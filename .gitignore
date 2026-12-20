@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.cache/
+.runtime/
+.local/
+playwright-report/
+test-results/
+app-config.json
+*.log

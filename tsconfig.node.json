@@ -1,0 +1,23 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "noEmit": false,
+    "outDir": ".cache/node",
+    "rootDir": "src",
+    "lib": ["ES2022", "DOM"],
+    "types": ["node"]
+  },
+  "include": [
+    "src/core/**/*.ts",
+    "src/contracts/**/*.ts",
+    "src/server/**/*.ts",
+    "src/web/i18n/ja.ts",
+    "src/web/i18n/th.ts",
+    "src/web/i18n/en.ts",
+    "src/web/i18n/locales.ts",
+    "src/web/features/editor/graph-layout.ts",
+    "src/web/features/browsing/query.ts"
+  ]
+}

@@ -1,0 +1,70 @@
+name: Foundation CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: foundation-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  verify:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Select validation
+        id: plan
+        run: node scripts/ci-plan.mjs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - name: Check documentation links
+        if: steps.plan.outputs.full != 'true'
+        run: |
+          node --input-type=module <<'NODE'
+          import { readdir, readFile } from 'node:fs/promises';
+          import path from 'node:path';
+          const docs = ['README.md', 'README.th.md', 'README.en.md', ...(await readdir('docs')).filter((f) => f.endsWith('.md')).map((f) => 'docs/' + f)];
+          for (const file of docs) {
+            const text = await readFile(file, 'utf8');
+            for (const [, link] of [...text.matchAll(/\]\(([^)]+)\)/g), ...text.matchAll(/\b(?:src|srcset)="([^"]+)"/g)]) {
+              if (/^(?:https?:|#|mailto:)/.test(link)) continue;
+              const target = decodeURIComponent(link.split('#')[0]);
+              if (target) await readFile(path.resolve(path.dirname(file), target));
+            }
+          }
+          NODE
+      - uses: actions/setup-node@v7
+        if: steps.plan.outputs.full == 'true'
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+        if: steps.plan.outputs.full == 'true'
+      - run: npx playwright install --with-deps chromium
+        if: steps.plan.outputs.full == 'true'
+      - name: Validate application
+        if: steps.plan.outputs.full == 'true'
+        run: npm run verify
+      - name: Record verified tree
+        if: steps.plan.outputs.full == 'true'
+        run: git rev-parse HEAD > verified-tree.txt
+      - uses: actions/upload-artifact@v7
+        if: steps.plan.outputs.full == 'true'
+        with:
+          name: verified-tree-${{ steps.plan.outputs.tree }}
+          path: verified-tree.txt
+          retention-days: 7
+      - uses: actions/upload-artifact@v7
+        if: failure() && steps.plan.outputs.full == 'true'
+        with:
+          name: foundation-browser-evidence
+          path: test-results/
+          if-no-files-found: ignore
+          retention-days: 7

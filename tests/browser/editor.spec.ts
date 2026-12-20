@@ -1,0 +1,2805 @@
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import AxeBuilder from '@axe-core/playwright';
+import { expect, type Page, test } from '@playwright/test';
+import type { UploadRejection } from '../../src/contracts/editor.js';
+import { headerPoint, observeGraphs, verifyRenderedGraphs } from './graph-observation.js';
+
+const tenant = '11111111-1111-1111-1111-111111111111';
+const id = '22222222-2222-2222-2222-222222222222';
+const initial = {
+  $schema:
+    'https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#',
+  contentVersion: '1.0.0.0',
+  triggers: {},
+  actions: { Before: { type: 'Compose', inputs: 'original' } },
+  extra: { unknown: 'preserve' },
+};
+const text = JSON.stringify(initial, null, 2);
+const hash = createHash('sha256').update(JSON.stringify(initial)).digest('hex');
+const answer = JSON.stringify({
+  baseSha256: hash,
+  summary: 'Rename consistently',
+  patch: [
+    { op: 'add', path: '/actions/After', value: { type: 'Compose', inputs: 'changed' } },
+    { op: 'remove', path: '/actions/Before' },
+  ],
+});
+type Hooks = {
+  prompt: string;
+  opened: string[];
+  closed: number;
+  failCopy: boolean;
+  failPaste: boolean;
+  delayCopy: boolean;
+  finishCopy: (() => void) | null;
+  delayPaste: boolean;
+  finishPaste: (() => void) | null;
+};
+declare global {
+  interface Window {
+    testEditor: Hooks;
+  }
+}
+
+const localeLabels = { ja: '日本語', th: 'ไทย', en: 'English' } as const;
+async function selectLocale(page: Page, locale: keyof typeof localeLabels) {
+  await page.locator('.account-avatar').click();
+  await page
+    .locator('#account-surface')
+    .getByRole('button', { name: localeLabels[locale], exact: true })
+    .click();
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#account-surface')).toBeHidden();
+}
+
+async function fixture(
+  page: Page,
+  capability = 'writable',
+  unknown = false,
+  initialText = text,
+  options: {
+    name?: string;
+    beforeDocument?: () => Promise<void>;
+    beforeUpload?: () => Promise<void>;
+    provider?: 'flowrp';
+    shared?: boolean;
+    pendingText?: string;
+    rejection?: UploadRejection;
+    uploadIssue?: 'drift' | 'conflict' | 'backup' | 'expired';
+  } = {},
+) {
+  const flowName = options.name ?? 'Approval';
+  const external: string[] = [];
+  const writes: string[] = [];
+  const reconciliations: unknown[] = [];
+  let current = initialText;
+  await page.addInitScript(() => {
+    window.testEditor = {
+      prompt: '',
+      opened: [],
+      closed: 0,
+      failCopy: false,
+      failPaste: false,
+      delayCopy: false,
+      finishCopy: null,
+      delayPaste: false,
+      finishPaste: null,
+    };
+    Object.defineProperty(navigator, 'clipboard', {
+      value: {
+        writeText: async (value: string) => {
+          if (window.testEditor.failCopy) throw Error('permission denied');
+          if (window.testEditor.delayCopy)
+            await new Promise<void>((resolve) => {
+              window.testEditor.finishCopy = resolve;
+            });
+          window.testEditor.prompt = value;
+        },
+        readText: async () => {
+          if (window.testEditor.failPaste) throw Error('permission denied');
+          if (window.testEditor.delayPaste)
+            await new Promise<void>((resolve) => {
+              window.testEditor.finishPaste = resolve;
+            });
+          return window.testEditor.prompt;
+        },
+      },
+    });
+    window.open = ((url: string) => {
+      window.testEditor.opened.push(String(url));
+      return null;
+    }) as typeof window.open;
+    window.close = () => {
+      window.testEditor.closed += 1;
+    };
+  });
+  await page.route('**/*', async (route) => {
+    const url = new URL(route.request().url());
+    if (url.hostname !== '127.0.0.1') {
+      external.push(url.href);
+      await route.abort();
+      return;
+    }
+    if (!url.pathname.startsWith('/api/') || url.pathname === '/api/health') {
+      await route.continue();
+      return;
+    }
+    let body: unknown;
+    switch (url.pathname) {
+      case '/api/session/profile':
+        body = {};
+        break;
+      case '/api/session':
+        body = { tenantId: tenant, account: { tenantId: tenant, name: 'person@example.test' } };
+        break;
+      case '/api/environments':
+        body = {
+          environments: [
+            {
+              id: tenant,
+              name: 'Production',
+              url: 'https://company.crm.dynamics.com',
+              type: 'Production',
+            },
+          ],
+          excluded: 0,
+        };
+        break;
+      case '/api/flows':
+        body = { flows: [], quarantined: 0 };
+        break;
+      case '/api/flows/metadata':
+        body = { available: true, solutionsAvailable: true, currentUserId: '', solutions: [] };
+        break;
+      case '/api/document':
+        await options.beforeDocument?.();
+        body = {
+          sessionId: id,
+          name: flowName,
+          state: 'active',
+          modifiedOn: '2026-11-19T03:42:10Z',
+          text: current,
+          pendingText: options.pendingText ?? null,
+          capability,
+          provider: options.provider,
+          ...(options.shared ? { shared: true } : {}),
+        };
+        break;
+      case '/api/document/upload': {
+        const submitted = route.request().postDataJSON();
+        writes.push(submitted.text);
+        await options.beforeUpload?.();
+        if (options.uploadIssue === 'expired') {
+          await route.fulfill({ status: 409, json: { error: 'DOCUMENT_EXPIRED' } });
+          return;
+        }
+        if (options.uploadIssue === 'backup') {
+          await route.fulfill({ status: 500, json: { error: 'BACKUP_FAILED' } });
+          return;
+        }
+        if (options.uploadIssue === 'drift') {
+          await route.fulfill({ status: 409, json: { error: 'REMOTE_DRIFT' } });
+          return;
+        }
+        if (options.uploadIssue === 'conflict') {
+          body = { outcome: 'conflict', document: null };
+          break;
+        }
+        if (options.rejection) {
+          body = {
+            outcome: unknown ? 'unknown' : 'unchanged',
+            document: null,
+            rejection: options.rejection,
+          };
+          break;
+        }
+        current = submitted.text;
+        body = unknown
+          ? { outcome: 'unknown', document: null }
+          : {
+              outcome: 'verified',
+              document: {
+                sessionId: id,
+                name: flowName,
+                state: 'inactive',
+                modifiedOn: '2026-11-19T04:50:00Z',
+                text: current,
+                pendingText: null,
+                capability,
+                provider: options.provider,
+              },
+            };
+        break;
+      }
+      case '/api/document/reconcile':
+        reconciliations.push(route.request().postDataJSON());
+        if (options.pendingText && options.rejection) {
+          body = { outcome: 'unchanged', document: null, rejection: options.rejection };
+          break;
+        }
+        if (options.pendingText) {
+          body = {
+            outcome: route.request().postDataJSON().acknowledgeUnchanged ? 'unchanged' : 'unknown',
+            document: null,
+          };
+          break;
+        }
+        body = {
+          outcome: 'verified',
+          document: {
+            sessionId: id,
+            name: flowName,
+            text: current,
+            pendingText: null,
+            capability,
+          },
+        };
+        break;
+      default:
+        throw Error(`Unexpected API ${url.pathname}`);
+    }
+    await route.fulfill({ json: body, headers: { 'X-FlowSlate-Instance': 'local-1' } });
+  });
+  const flowId = options.provider === 'flowrp' ? `flowrp~${id}` : id;
+  await page.goto(`/#/environments/${tenant}/flows/${flowId}`);
+  await expect(page.getByRole('heading', { name: flowName })).toBeVisible();
+  await expect(page.locator('.monaco-diff-editor')).toBeVisible();
+  return { external, writes, reconciliations };
+}
+const workflow = (page: Page) => page.locator('.editor-workflow');
+const step = (page: Page, number: number) => workflow(page).locator(`[data-step="${number}"]`);
+
+async function expectProgress(page: Page, current: number | null, complete: number[]) {
+  const steps = current === 5 ? [1, 2, 3, 4, 5] : [1, 2, 3, 4];
+  await expect
+    .poll(() =>
+      workflow(page)
+        .locator('[data-step]:visible')
+        .evaluateAll((sections) =>
+          sections.map((section) => ({
+            number: Number(section.getAttribute('data-step')),
+            current: section.getAttribute('aria-current') === 'step',
+            complete: section.getAttribute('data-complete') === 'true',
+          })),
+        ),
+    )
+    .toEqual(
+      steps.map((number) => ({
+        number,
+        current: current === number,
+        complete: complete.includes(number),
+      })),
+    );
+}
+
+async function sectionPositions(page: Page) {
+  return workflow(page).evaluate((pane) => {
+    const top = pane.getBoundingClientRect().top;
+    return Array.from(pane.querySelectorAll('[data-step]'), (section) =>
+      Math.round(section.getBoundingClientRect().top - top),
+    );
+  });
+}
+
+async function edit(page: Page, value: string) {
+  const area = page.getByRole('textbox', { name: '編集後の定義', exact: true });
+  await area.focus();
+  await page.keyboard.press('Control+a');
+  await area.evaluate((element, text) => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData('text/plain', text);
+    element.dispatchEvent(
+      new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }),
+    );
+  }, value);
+}
+async function exported(page: Page) {
+  const download = page.waitForEvent('download');
+  await page.getByRole('button', { name: /^(JSONを保存|Save JSON|บันทึก JSON)$/ }).click();
+  const item = await download;
+  return readFile((await item.path()) as string, 'utf8');
+}
+async function manualAnswer(page: Page) {
+  const field = page.getByRole('textbox', { name: 'チャットの回答', exact: true });
+  if (!(await field.isVisible())) {
+    await page.getByRole('button', { name: '手動で貼り付け', exact: true }).click();
+  }
+  return field;
+}
+async function uploadEdits(page: Page) {
+  await page.getByRole('button', { name: '変更をアップロード', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Approval', exact: true });
+  await expect(dialog).toContainText('Production');
+  await dialog.getByRole('button', { name: 'アップロード', exact: true }).click();
+}
+
+test('request and copy controls stay reachable below Monaco in narrow editor layouts', async ({
+  page,
+}) => {
+  await fixture(page);
+  const monaco = page.locator('.monaco-host');
+  const request = step(page, 1).getByRole('textbox', { name: '変更したい内容を入力' });
+  const copy = step(page, 2).getByRole('button', { name: 'コピーしてチャットを開く' });
+
+  for (const [width, height] of [
+    [390, 844],
+    [640, 900],
+    [768, 1024],
+    [900, 800],
+  ]) {
+    await page.setViewportSize({ width, height });
+    const monacoBottom = await monaco.evaluate((element) => element.getBoundingClientRect().bottom);
+    for (const control of [request, copy]) {
+      const top = await control.evaluate((element) => element.getBoundingClientRect().top);
+      expect(top, `${width}x${height}`).toBeGreaterThanOrEqual(monacoBottom);
+    }
+  }
+  for (const width of [901, 1280]) {
+    await page.setViewportSize({ width, height: 800 });
+    const monacoRight = await monaco.evaluate((element) => element.getBoundingClientRect().right);
+    for (const control of [request, copy]) {
+      const left = await control.evaluate((element) => element.getBoundingClientRect().left);
+      expect(left, `${width}x800`).toBeGreaterThanOrEqual(monacoRight);
+    }
+  }
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await request.click();
+  await request.fill('Rename the action');
+  await copy.click();
+  await expect.poll(() => page.evaluate(() => window.testEditor.opened)).toHaveLength(1);
+  await page.screenshot({ path: 'test-results/editor-workflow-390x844.png', fullPage: true });
+});
+
+test('Tab and Shift+Tab leave the editable JSON pane without changing Modified', async ({
+  page,
+}) => {
+  await fixture(page);
+  const modified = page.getByRole('textbox', { name: '編集後の定義', exact: true });
+  const original = page.getByRole('textbox', { name: '元の定義（読み取り専用）', exact: true });
+  const settings = page.getByRole('button', { name: '表示設定', exact: true });
+
+  await modified.focus();
+  await page.keyboard.press('Tab');
+  await expect(workflow(page).locator(':focus')).toBeFocused();
+
+  await modified.focus();
+  await page.keyboard.press('Shift+Tab');
+  await expect(original).toBeFocused();
+  await page.keyboard.press('Shift+Tab');
+  await expect(settings).toBeFocused();
+  expect(await exported(page)).toBe(text);
+
+  await modified.focus();
+  await page.keyboard.press('Control+m');
+  await page.keyboard.press('Tab');
+  await expect(modified).toBeFocused();
+  expect(await exported(page)).not.toBe(text);
+
+  await modified.focus();
+  await page.keyboard.press('Control+m');
+  await page.keyboard.press('Tab');
+  await expect(workflow(page).locator(':focus')).toBeFocused();
+});
+
+test('real Monaco patch is one undo transaction, preserves locale and verifies upload', async ({
+  page,
+}) => {
+  const f = await fixture(page);
+  const upload = page.getByRole('button', { name: '変更をアップロード' });
+  await expectProgress(page, 1, []);
+  await expect(upload).toBeDisabled();
+  await expect(upload).toBeInViewport({ ratio: 1 });
+  await page.screenshot({ animations: 'disabled', path: 'test-results/workflow-initial-ja.png' });
+  await (await manualAnswer(page)).fill(answer);
+  await page.getByRole('button', { name: '変更を確認', exact: true }).click();
+  await page
+    .getByRole('dialog', { name: '変更を確認' })
+    .getByRole('button', { name: 'エディターに適用', exact: true })
+    .click();
+  await expect(upload).toBeEnabled();
+  await expectProgress(page, 4, [3]);
+  await expect(upload).toBeInViewport({ ratio: 1 });
+  const applied = page.getByRole('navigation', { name: '適用した変更' });
+  const next = applied.getByRole('button', { name: '次の変更' });
+  const previous = applied.getByRole('button', { name: '前の変更' });
+  const modified = page.getByRole('textbox', { name: '編集後の定義', exact: true });
+  const selected = () =>
+    modified.evaluate((element) => {
+      const { text, selectionStart, selectionEnd } = (
+        element as HTMLElement & {
+          editContext: { text: string; selectionStart: number; selectionEnd: number };
+        }
+      ).editContext;
+      return text.slice(selectionStart, selectionEnd);
+    });
+  await expect(previous).toBeDisabled();
+  await applied.getByRole('button', { name: '削除 /actions/Before' }).click();
+  await expect.poll(selected).toBe('"actions"');
+  await next.focus();
+  await next.press('Enter');
+  await expect(next).toBeFocused();
+  await expect(next).toBeDisabled();
+  await applied.getByRole('button', { name: '追加 /actions/After' }).click();
+  await expect.poll(selected).toBe('"After"');
+  const navRight = () => applied.evaluate((el) => el.getBoundingClientRect().right);
+  const editorRight = () =>
+    page.locator('.monaco-host').evaluate((el) => el.getBoundingClientRect().right);
+  expect(await navRight()).toBeCloseTo(await editorRight(), 0);
+  await page.screenshot({ path: 'test-results/editor-applied-navigation-ja.png', fullPage: true });
+  const desktop = page.viewportSize();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await applied.scrollIntoViewIfNeeded();
+  expect(await navRight()).toBeCloseTo(await editorRight(), 0);
+  await expect(applied.getByRole('button', { name: '追加 /actions/After' })).toBeInViewport();
+  await applied.screenshot({ path: 'test-results/editor-applied-navigation-narrow-ja.png' });
+  if (desktop) await page.setViewportSize(desktop);
+  await previous.click();
+  await expect(applied.getByRole('button', { name: '削除 /actions/Before' })).toBeVisible();
+  const patched = JSON.parse(await exported(page));
+  expect(patched.actions.After.inputs).toBe('changed');
+  expect(patched.actions.Before).toBeUndefined();
+  expect(patched.extra).toEqual(initial.extra);
+  await page.getByRole('button', { name: '元に戻す', exact: true }).click();
+  await expect(upload).toBeVisible();
+  await expect(upload).toBeDisabled();
+  await expect(applied).toHaveCount(0);
+  expect(JSON.parse(await exported(page))).toEqual(initial);
+  await page.getByRole('button', { name: 'やり直す', exact: true }).click();
+  await expect(upload).toBeEnabled();
+  await expectProgress(page, 4, []);
+  await selectLocale(page, 'th');
+  expect(JSON.parse(await exported(page))).toEqual(patched);
+  await page.screenshot({ path: 'test-results/editor-th.png', fullPage: true });
+  await selectLocale(page, 'ja');
+  await uploadEdits(page);
+  await expect(step(page, 4).getByRole('status')).toHaveText('保存済み · 送信した内容と一致');
+  await step(page, 4).screenshot({ path: 'test-results/editor-upload-verified-ja.png' });
+  expect(f.writes).toHaveLength(1);
+  expect(JSON.parse(f.writes[0] as string)).toEqual(patched);
+  await page.screenshot({ animations: 'disabled', path: 'test-results/e-save-success-ja.png' });
+  await expectProgress(page, null, [4]);
+  await expect(step(page, 5)).toHaveCount(0);
+  await expect(upload).toHaveCount(0);
+  expect(f.external).toEqual([]);
+});
+
+test('review compares with current Modified and requires confirmation before one local edit', async ({
+  page,
+}) => {
+  const original = {
+    ...initial,
+    parameters: { $connections: { defaultValue: { primary: { id: 'old-connection' } } } },
+  };
+  const modified = {
+    ...original,
+    actions: { Before: { ...initial.actions.Before, inputs: 'manual-only-edit' } },
+  };
+  const modifiedText = JSON.stringify(modified, null, 2);
+  const reviewedParameters = {
+    $connections: { defaultValue: { primary: { id: 'new-connection' } } },
+  };
+  const reply = JSON.stringify({
+    baseSha256: createHash('sha256').update(JSON.stringify(modified)).digest('hex'),
+    summary: 'Change the connection',
+    patch: [{ op: 'replace', path: '/parameters', value: reviewedParameters }],
+  });
+  const f = await fixture(page, 'writable', false, JSON.stringify(original, null, 2));
+  await edit(page, modifiedText);
+  const answerField = await manualAnswer(page);
+  await answerField.fill(reply);
+  const prepare = page.getByRole('button', { name: '変更を確認', exact: true });
+  await prepare.click();
+  const review = page.getByRole('dialog', { name: '変更を確認' });
+  await expect(review).toBeVisible();
+  const cancelReview = review.getByRole('button', { name: 'キャンセル', exact: true });
+  await expect(cancelReview).toBeFocused();
+  await expect(
+    review.getByText('/parameters/$connections/defaultValue/primary/id', { exact: true }),
+  ).toBeVisible();
+  await expect(review.getByText('接続参照', { exact: true }).first()).toBeVisible();
+  await expect(review.getByText('primary の接続先')).toBeVisible();
+  await expect(review.locator('mark')).toHaveText(['old', 'new']);
+  await expect(review).toContainText('old-connection');
+  await expect(review).toContainText('new-connection');
+  await expect(review).not.toContainText('manual-only-edit');
+  await expect(page.locator('.editor-layout .monaco-diff-editor')).toContainText('old-connection');
+  await expect(page.locator('.editor-layout .monaco-diff-editor')).not.toContainText(
+    'new-connection',
+  );
+  expect(f.writes).toEqual([]);
+  await page.screenshot({ path: 'test-results/editor-patch-review-ja.png', fullPage: true });
+  await review.screenshot({ path: 'test-results/editor-patch-review-dialog-ja.png' });
+  await cancelReview.click();
+  await expect(review).toBeHidden();
+  await expect(prepare).toBeFocused();
+  await page.evaluate(() => {
+    window.testEditor.prompt = 'overwritten';
+  });
+  await page.getByRole('button', { name: '変更内容をもう一度確認' }).click();
+  await expect(review).toContainText('new-connection');
+  await cancelReview.click();
+  expect(await exported(page)).toBe(modifiedText);
+
+  await page.evaluate((value) => {
+    window.testEditor.prompt = value;
+  }, reply);
+  await page.getByRole('button', { name: '回答を貼り付けて確認', exact: true }).click();
+  await expect(review).toBeVisible();
+  await review.getByRole('button', { name: 'エディターに適用', exact: true }).click();
+  await expect(review).toBeHidden();
+  expect(JSON.parse(await exported(page))).toEqual({ ...modified, parameters: reviewedParameters });
+  await page.getByRole('button', { name: '元に戻す', exact: true }).click();
+  expect(await exported(page)).toBe(modifiedText);
+  expect(f.writes).toEqual([]);
+  expect(f.external).toEqual([]);
+});
+
+test('editing during a delayed clipboard read cannot prepare a review for the old version', async ({
+  page,
+}) => {
+  const f = await fixture(page);
+  await page.evaluate((value) => {
+    window.testEditor.prompt = value;
+    window.testEditor.delayPaste = true;
+  }, answer);
+  await page.getByRole('button', { name: '回答を貼り付けて確認', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => window.testEditor.finishPaste !== null)).toBe(true);
+  const edited = JSON.stringify({ ...initial, contentVersion: '2' }, null, 2);
+  await edit(page, edited);
+  await page.evaluate(() => window.testEditor.finishPaste?.());
+  await expect(page.locator('.editor-workflow [role="alert"]')).toBeVisible();
+  await expect(page.getByRole('dialog', { name: '変更を確認' })).toHaveCount(0);
+  expect(await exported(page)).toBe(edited);
+  expect(f.writes).toEqual([]);
+});
+
+test('invalid and wrong-base answers do not change Monaco; invalid JSON can be exported', async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    let lastCopy: string | undefined;
+    Object.defineProperty(navigator, 'clipboard', {
+      value: {
+        readText: async () => lastCopy,
+        writeText: async (value: string) => {
+          if (lastCopy !== undefined) throw new DOMException('Denied', 'NotAllowedError');
+          lastCopy = value;
+        },
+      },
+    });
+  });
+  const f = await fixture(page, 'writable', false, text, { name: '経費 / Review: draft?' });
+  for (const value of ['[]', answer.replace(hash, 'b'.repeat(64))]) {
+    await (await manualAnswer(page)).fill(value);
+    await page.getByRole('button', { name: '変更を確認', exact: true }).click();
+    await expect(page.locator('.editor-workflow [role="alert"]')).toBeVisible();
+    expect(JSON.parse(await exported(page))).toEqual(initial);
+  }
+  await edit(page, '{ invalid');
+  await expect(page.getByRole('button', { name: '変更をアップロード' })).toBeDisabled();
+  expect(await exported(page)).toBe('{ invalid');
+  const trigger = page.getByRole('button', { name: 'JSONをプレビュー', exact: true });
+  await trigger.focus();
+  await page.keyboard.press('Enter');
+  const dialog = page.getByRole('dialog', { name: 'JSONをプレビュー' });
+  await expect(dialog).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(trigger).toBeFocused();
+  await trigger.click();
+  const preview = dialog.getByRole('textbox', { name: '編集後の定義' });
+  await expect(preview).toHaveValue('{ invalid');
+  const copy = dialog.getByRole('button', { name: 'JSONをコピー', exact: true });
+  await copy.focus();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(trigger).toBeFocused();
+  await trigger.click();
+  await expect(preview).toHaveValue('{ invalid');
+  await copy.click();
+  await expect(dialog.getByRole('status')).toHaveText('JSONをコピーしました。');
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('{ invalid');
+  await copy.click();
+  await expect(dialog.getByRole('status')).toContainText('選択中のテキストを手動でコピー');
+  await expect(preview).toBeFocused();
+  expect(
+    await preview.evaluate((el) => {
+      const area = el as HTMLTextAreaElement;
+      return area.value.slice(area.selectionStart, area.selectionEnd);
+    }),
+  ).toBe('{ invalid');
+  const downloaded = page.waitForEvent('download');
+  await dialog.getByRole('button', { name: 'JSONを保存', exact: true }).click();
+  const file = await downloaded;
+  expect(file.suggestedFilename()).toBe('FlowSlate-経費 _ Review_ draft_.json');
+  expect(await readFile((await file.path()) as string, 'utf8')).toBe('{ invalid');
+  await page.screenshot({ path: 'test-results/editor-json-export-ja.png', animations: 'disabled' });
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await expect(trigger).toBeFocused();
+  expect(f.writes).toEqual([]);
+  await expect(page.locator('.squiggly-error').first()).toBeVisible();
+  await expect(
+    page.getByText(
+      'JSONの構文や構造に誤りがあります。修正するまで適用やアップロードはできません。',
+    ),
+  ).toBeVisible();
+});
+test('clipboard success precedes chat opening, denial has manual fallback, stale copy opens no chat', async ({
+  page,
+}) => {
+  await fixture(page);
+  await page
+    .getByRole('textbox', { name: '変更したい内容を入力', exact: true })
+    .fill('Rename appropriately');
+  const copy = page.getByRole('button', { name: 'コピーしてチャットを開く', exact: true }).first();
+  await page.evaluate(() => {
+    window.testEditor.failCopy = true;
+  });
+  await copy.click();
+  await expect(page.getByRole('textbox', { name: 'プロンプト全文' })).toBeVisible();
+  expect(await page.evaluate(() => window.testEditor.opened)).toEqual([]);
+  await page.evaluate(() => {
+    window.testEditor.failCopy = false;
+    window.testEditor.delayCopy = true;
+  });
+  await copy.click();
+  await expect(copy).toBeDisabled();
+  await expect.poll(() => page.evaluate(() => window.testEditor.finishCopy !== null)).toBe(true);
+  await edit(page, JSON.stringify({ ...initial, extra: { changed: true } }, null, 2));
+  await page.evaluate(() => window.testEditor.finishCopy?.());
+  await expect(
+    page.getByText('処理中に編集内容が変わりました。現在の内容でもう一度お試しください。'),
+  ).toBeVisible();
+  expect(await page.evaluate(() => window.testEditor.opened)).toEqual([]);
+  await page.evaluate(() => {
+    window.testEditor.delayCopy = false;
+  });
+  await copy.click();
+  await expect(
+    page.getByRole('button', { name: '回答を貼り付けて確認', exact: true }),
+  ).toBeEnabled();
+  const hooks = await page.evaluate(() => ({
+    prompt: window.testEditor.prompt,
+    opened: window.testEditor.opened,
+  }));
+  expect(hooks.opened).toHaveLength(1);
+  expect(hooks.prompt).toContain('CURRENT_DEFINITION_JSON');
+  expect(hooks.prompt).toContain('````json');
+});
+test('formatting-only edits are protected from discard without enabling an upload', async ({
+  page,
+}) => {
+  const f = await fixture(page);
+  const formatted = JSON.stringify(initial);
+  await edit(page, formatted);
+  await expect(page.getByRole('button', { name: '変更をアップロード' })).toBeDisabled();
+
+  await page.getByRole('button', { name: '再読み込み', exact: true }).click();
+  const reloadDialog = page.locator('dialog.leave-dialog[open]');
+  await expect(reloadDialog).toBeVisible();
+  await reloadDialog.getByRole('button', { name: '編集を続ける', exact: true }).click();
+  await expect(reloadDialog).toBeHidden();
+  expect(await exported(page)).toBe(formatted);
+
+  await page.getByRole('button', { name: 'フロー一覧へ戻る', exact: true }).click();
+  await expect(page.getByRole('dialog', { name: '編集画面を離れますか？' })).toBeVisible();
+  await page.getByRole('button', { name: '編集を続ける', exact: true }).click();
+  expect(await exported(page)).toBe(formatted);
+  expect(f.writes).toEqual([]);
+});
+
+test('dirty navigation can be canceled and unknown upload is reconciled without retry', async ({
+  page,
+}) => {
+  let completeUpload!: () => void;
+  const responseGate = new Promise<void>((resolve) => {
+    completeUpload = resolve;
+  });
+  const f = await fixture(page, 'writable', true, text, { beforeUpload: () => responseGate });
+  await edit(page, JSON.stringify({ ...initial, contentVersion: '2' }, null, 2));
+  await expectProgress(page, 4, []);
+  await page.screenshot({
+    animations: 'disabled',
+    path: 'test-results/workflow-manual-edit-ja.png',
+  });
+  await page.getByRole('button', { name: 'フロー一覧へ戻る', exact: true }).click();
+  await expect(page.getByRole('dialog')).toBeVisible();
+  await page.getByRole('button', { name: '編集を続ける', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Approval' })).toBeVisible();
+  await uploadEdits(page);
+  await expect(step(page, 4).getByRole('status')).toContainText('アップロード中…');
+  await expect(step(page, 5)).toHaveCount(0);
+  await step(page, 4).screenshot({ path: 'test-results/editor-upload-pending-ja.png' });
+  completeUpload();
+  await expect(step(page, 5).getByRole('heading')).toHaveText(/アップロード結果を確認/);
+  const reconcile = step(page, 5).getByRole('button', {
+    name: 'アップロード結果を確認',
+    exact: true,
+  });
+  await expect(reconcile).toBeVisible();
+  await expectProgress(page, 5, []);
+  await workflow(page).screenshot({
+    animations: 'disabled',
+    path: 'test-results/workflow-unknown-pane-ja.png',
+  });
+  await expect(
+    page.getByRole('status').filter({ hasText: 'アップロード結果をまだ確認できていません。' }),
+  ).toBeVisible();
+  await expect(page.getByRole('button', { name: '再読み込み', exact: true })).toBeDisabled();
+  await page
+    .locator('.editor-upload')
+    .screenshot({ path: 'test-results/editor-upload-unknown-ja.png' });
+  await expect(page.getByRole('button', { name: '変更をアップロード' })).toHaveCount(0);
+  await page.screenshot({ animations: 'disabled', path: 'test-results/e-save-unknown-ja.png' });
+  await reconcile.click();
+  await expect(page.getByText('保存済み · 送信した内容と一致')).toBeVisible();
+  await expect(step(page, 5)).toHaveCount(0);
+  await expect(step(page, 4)).toHaveAttribute('data-complete', 'true');
+  expect(f.writes).toHaveLength(1);
+});
+test('upload failure before sending shows the cause and keeps the local edits', async ({
+  page,
+}) => {
+  const f = await fixture(page, 'writable', false, text, { uploadIssue: 'backup' });
+  const edited = JSON.stringify({ ...initial, contentVersion: '2' }, null, 2);
+  await edit(page, edited);
+  const upload = page.getByRole('button', { name: '変更をアップロード' });
+  await uploadEdits(page);
+  await expect(page.locator('.editor-upload').getByRole('alert')).toContainText('バックアップ');
+  await expectProgress(page, 5, []);
+  await expect(page.getByRole('button', { name: 'アップロード結果を確認' })).toHaveCount(0);
+  await expect(upload).toBeEnabled();
+  await page.screenshot({ animations: 'disabled', path: 'test-results/e-save-backup-ja.png' });
+  expect(await exported(page)).toBe(edited);
+  expect(f.writes).toEqual([edited]);
+});
+for (const uploadIssue of ['drift', 'conflict'] as const) {
+  test(`upload ${uploadIssue} offers export and reload while preserving local edits`, async ({
+    page,
+  }) => {
+    const f = await fixture(page, 'writable', false, text, { uploadIssue });
+    const edited = JSON.stringify({ ...initial, contentVersion: '2' }, null, 2);
+    await edit(page, edited);
+    const upload = page.getByRole('button', { name: '変更をアップロード' });
+    await uploadEdits(page);
+    const recovery = page.locator('.editor-upload');
+    const message =
+      uploadIssue === 'drift'
+        ? 'Power Automate 側で別の変更が見つかったため、アップロードを中止しました。'
+        : 'Power Automate 上の内容が、送信した内容と異なります。';
+    await expect(step(page, 4).getByRole('status')).toHaveText(message);
+    await expect(step(page, 5).getByRole('heading')).toHaveText(/元の定義と編集内容を比較/);
+    await step(page, 5).getByRole('button', { name: '元の定義と編集内容を比較' }).click();
+    await expect(page.locator('.original-in-monaco-diff-editor .view-lines')).toBeVisible();
+    await expectProgress(page, 5, []);
+    await expect(upload).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'アップロード結果を確認' })).toHaveCount(0);
+    expect(await exported(page)).toBe(edited);
+    const reload = recovery.getByRole('button', { name: '再読み込み', exact: true });
+    await page.screenshot({ path: `test-results/e-save-${uploadIssue}-ja.png` });
+    if (uploadIssue === 'conflict') {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await reload.scrollIntoViewIfNeeded();
+      await recovery.screenshot({ path: 'test-results/editor-upload-conflict-ja.png' });
+      await page.screenshot({ path: 'test-results/editor-upload-conflict-narrow-ja.png' });
+    }
+    await reload.click();
+    const reloadDialog = page.locator('dialog.leave-dialog[open]');
+    await expect(reloadDialog).toBeVisible();
+    await reloadDialog.getByRole('button', { name: '編集を続ける', exact: true }).click();
+    await expect(reloadDialog).toBeHidden();
+    expect(await exported(page)).toBe(edited);
+    await reload.click();
+    await expect(reloadDialog).toBeVisible();
+    await reloadDialog.getByRole('button', { name: '変更を破棄して離れる', exact: true }).click();
+    await expect(recovery.getByRole('status')).toBeEmpty();
+    await expectProgress(page, 1, []);
+    expect(await exported(page)).toBe(text);
+    expect(f.writes).toEqual([edited]);
+    expect(f.reconciliations).toEqual([]);
+  });
+}
+test('provider upload warns about concurrent edits and writes only after confirmation', async ({
+  page,
+}) => {
+  const f = await fixture(page, 'writable', false, text, { provider: 'flowrp' });
+  const edited = JSON.stringify({ ...initial, contentVersion: '2' }, null, 2);
+  await edit(page, edited);
+  const upload = page.getByRole('button', { name: '変更をアップロード' });
+  await upload.click();
+  const dialog = page.getByRole('dialog', { name: 'Approval', exact: true });
+  await expect(dialog).toContainText('別の端末で同じフローを編集しないでください');
+  await expect(dialog.locator('.patch-review-list')).toHaveCount(0);
+  await page.screenshot({ animations: 'disabled', path: 'test-results/e-save-flowrp-ja.png' });
+  await dialog.getByRole('button', { name: 'キャンセル' }).click();
+  expect(f.writes).toHaveLength(0);
+  await uploadEdits(page);
+  await expect(page.getByText('保存済み · 送信した内容と一致')).toBeVisible();
+  expect(f.writes).toEqual([edited]);
+  await expect(upload).toHaveCount(0);
+});
+test('a local-only provider flow can reconcile a pending upload without retrying it', async ({
+  page,
+}) => {
+  const pendingText = JSON.stringify({ ...initial, contentVersion: '2' }, null, 2);
+  const f = await fixture(page, 'local', false, text, { provider: 'flowrp', pendingText });
+  const upload = page.getByRole('button', { name: '変更をアップロード' });
+  const readBack = page.getByRole('button', { name: 'アップロード結果を確認', exact: true });
+  const acknowledge = page.getByRole('button', { name: '反映されていないことを確認済み' });
+  await expect(upload).toHaveCount(0);
+  const response = page.waitForResponse((response) =>
+    response.url().endsWith('/api/document/reconcile'),
+  );
+  await readBack.click();
+  await response;
+  await expect(acknowledge).toBeEnabled();
+  await acknowledge.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: 'test-results/my-flows-reconcile-ja.png', fullPage: true });
+  await acknowledge.click();
+  const unchangedDialog = page.locator('dialog.leave-dialog[open]');
+  await expect(unchangedDialog).toBeVisible();
+  await unchangedDialog
+    .getByRole('button', { name: '反映されていないことを確認済み', exact: true })
+    .click();
+  await expect(readBack).toHaveCount(0);
+  await expect(upload).toHaveCount(0);
+  expect(f.reconciliations).toEqual([
+    { account: `${tenant}:person@example.test`, sessionId: id },
+    { account: `${tenant}:person@example.test`, sessionId: id, acknowledgeUnchanged: true },
+  ]);
+  expect(f.writes).toHaveLength(0);
+  expect(await exported(page)).toBe(pendingText);
+});
+test('draft stays read-only and editor UI is accessible in English', async ({ page }) => {
+  await fixture(page, 'draft');
+  await edit(page, '{must not replace a protected draft}');
+  expect(JSON.parse(await exported(page))).toEqual(initial);
+  await selectLocale(page, 'en');
+  await expect(
+    page.getByText('This unpublished version is protected. Edit it in Designer instead.'),
+  ).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Upload changes' })).toBeHidden();
+  const scan = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21aa']).analyze();
+  expect(scan.violations).toEqual([]);
+  await page.screenshot({ path: 'test-results/editor-en.png', fullPage: true });
+});
+
+test('questions keep the same chat; no changes and cancelling operations do not trigger repair', async ({
+  page,
+}) => {
+  const f = await fixture(page);
+  const clipboard = page.getByRole('button', { name: '回答を貼り付けて確認', exact: true });
+  await clipboard.click();
+  await expect(page.getByText('クリップボードが空です。')).toBeVisible();
+  await expect(page.getByRole('textbox', { name: 'チャットの回答' })).toBeFocused();
+  await page.getByRole('button', { name: '手動で貼り付け' }).click();
+  const request = page.getByRole('textbox', { name: '変更したい内容を入力', exact: true });
+  await request.fill('Notify the reviewer');
+  await page.getByRole('button', { name: 'コピーしてチャットを開く' }).click();
+  await expect.poll(() => page.evaluate(() => window.testEditor.opened.length)).toBe(1);
+  async function receive(value: object) {
+    await page.evaluate(
+      (data) => {
+        window.testEditor.prompt = data;
+      },
+      JSON.stringify({ baseSha256: hash, patch: [], ...value }),
+    );
+    await clipboard.click();
+  }
+  await receive({ summary: 'Clarify', messageMarkdown: 'NEEDS_INFORMATION: 通知先は誰ですか？' });
+  await expect(page.getByText('通知先は誰ですか？')).toBeVisible();
+  const reply = page.getByRole('textbox', { name: '質問への回答' });
+  await expect(reply).toBeFocused();
+  await reply.fill('経理部のチーム');
+  await page.screenshot({ path: 'test-results/e-question-ja.png' });
+  await page.getByRole('button', { name: '回答をコピー', exact: true }).click();
+  await expect
+    .poll(() => page.evaluate(() => window.testEditor.prompt))
+    .toContain('経理部のチーム');
+  const hooks = await page.evaluate(() => window.testEditor);
+  expect(hooks.prompt).toContain('Notify the reviewer');
+  expect(hooks.prompt).toContain('通知先は誰ですか？');
+  expect(hooks.opened).toHaveLength(1);
+  await receive({ summary: '既に通知先に含まれています。' });
+  await expect(page.getByText('変更はありません', { exact: true })).toBeVisible();
+  await expect(page.getByText('既に通知先に含まれています。')).toBeVisible();
+  await page.screenshot({ path: 'test-results/e-no-change-ja.png' });
+  await receive({
+    summary: 'Same',
+    patch: [{ op: 'replace', path: '/actions/Before/inputs', value: 'original' }],
+  });
+  await expect(page.getByText('適用しても現在の内容と変わりません')).toBeVisible();
+  await expect(page.getByRole('button', { name: '修正用プロンプトをコピー' })).toHaveCount(0);
+  await page.screenshot({ path: 'test-results/e-unchanged-ja.png' });
+  await receive({ summary: 'Wrong version', baseSha256: 'b'.repeat(64) });
+  await page.screenshot({ path: 'test-results/e-stale-ja.png' });
+  await page.getByRole('button', { name: '最新の内容で依頼をコピー' }).click();
+  await expect.poll(() => page.evaluate(() => window.testEditor.prompt)).toContain(hash);
+  const regenerated = await page.evaluate(() => window.testEditor.prompt);
+  expect(regenerated).toContain('PATCH_BASE_MISMATCH');
+  expect(regenerated).toContain('Wrong version');
+  expect(await page.evaluate(() => window.testEditor.opened.length)).toBe(1);
+  expect(await exported(page)).toBe(text);
+  expect(f.writes).toEqual([]);
+  expect(f.external).toEqual([]);
+});
+
+test('choosing a fenced proposal still requires review and cancel returns to the same choices', async ({
+  page,
+}) => {
+  const f = await fixture(page);
+  const candidate = (value: string) =>
+    JSON.stringify({
+      baseSha256: hash,
+      summary: '金額を変更',
+      patch: [{ op: 'replace', path: '/actions/Before/inputs', value, comment: 'ignored' }],
+    });
+  const fence = (value: string) => ['```json', candidate(value), '```'].join('\n');
+  const invalid = JSON.stringify({ baseSha256: hash, summary: '', patch: 'invalid' });
+  const proposals = ['参考 [', fence('120'), fence('150'), invalid].join('\n');
+  await page.evaluate((v) => {
+    window.testEditor.prompt = v;
+  }, proposals);
+  await page.getByRole('button', { name: '回答を貼り付けて確認' }).click();
+  const choices = step(page, 3).getByRole('button', { name: /金額を/ });
+  await expect(choices).toHaveCount(2);
+  await expect(choices.first()).toContainText('120');
+  await expect(choices.last()).toContainText('150');
+  await step(page, 3).getByRole('button', { name: '3', exact: true }).click();
+  await expect(step(page, 3).getByRole('alert')).toBeVisible();
+  await expect(choices).toHaveCount(2);
+  await choices.first().click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toContainText('120');
+  await dialog.getByRole('button', { name: 'キャンセル' }).click();
+  expect(await exported(page)).toBe(text);
+  await choices.last().click();
+  await expect(dialog).toContainText('150');
+  await dialog.getByRole('button', { name: 'エディターに適用' }).click();
+  await expectProgress(page, 4, [3]);
+  expect(JSON.parse(await exported(page)).actions.Before.inputs).toBe('150');
+  expect(f.writes).toEqual([]);
+  expect(f.external).toEqual([]);
+});
+
+test('chat handoff recovers from clipboard denial and an invalid path in the same chat', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const f = await fixture(page);
+  const request = page.getByRole('textbox', { name: '変更したい内容を入力', exact: true });
+  const copy = page.getByRole('button', { name: 'コピーしてチャットを開く', exact: true });
+  const clipboard = page.getByRole('button', { name: '回答を貼り付けて確認', exact: true });
+  const repair = page.getByRole('button', { name: '修正用プロンプトをコピー', exact: true });
+  const review = page.getByRole('dialog', { name: '変更を確認' });
+  const desiredChange = '承認フローの Before アクションを Approval_result に改名してください。';
+  const revisedRequest = 'Before の入力は維持したまま、名前を Approval_result に変更してください。';
+  const missingPath = '/actions/Approval_result/inputs';
+  const invalidAnswer = JSON.stringify({
+    baseSha256: hash,
+    summary: '承認結果の出力を変更',
+    patch: [{ op: 'replace', path: missingPath, value: '承認済み' }],
+  });
+  const validAnswer = JSON.stringify({
+    baseSha256: hash,
+    summary: '承認結果を作るアクションを改名',
+    patch: [
+      { op: 'add', path: '/actions/Approval_result', value: initial.actions.Before },
+      { op: 'remove', path: '/actions/Before' },
+    ],
+  });
+
+  await expectProgress(page, 1, []);
+  await expect(page.locator('.editor-identity')).toContainText('有効');
+  await expect(page.locator('.editor-identity time')).toHaveAttribute(
+    'datetime',
+    '2026-11-19T03:42:10Z',
+  );
+  await expect(step(page, 4)).toBeInViewport({ ratio: 1 });
+  const positions = await sectionPositions(page);
+  await page.screenshot({ animations: 'disabled', path: 'test-results/workflow-desktop-ja.png' });
+  await workflow(page).screenshot({
+    animations: 'disabled',
+    path: 'test-results/workflow-initial-pane-ja.png',
+  });
+  const samples = page.getByRole('button', { name: '依頼例' });
+  await request.fill('承認条件は維持');
+  const items = page.getByRole('menuitem');
+  await samples.hover();
+  await items.first().hover();
+  await expect(request).toBeFocused();
+  await page.mouse.move(25, 400);
+  await expect(items).toHaveCount(0);
+  await samples.hover();
+  await expect(items).toHaveCount(8);
+  await page.keyboard.insertText('。');
+  await expect(items).toHaveCount(0);
+  await page.mouse.move(25, 400);
+  await expect(request).toBeFocused();
+  await samples.press('ArrowDown');
+  await expect(items.first()).toBeFocused();
+  await page.keyboard.press('ArrowDown');
+  await expect(items.nth(1)).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(items).toHaveCount(0);
+  await expect(samples).toBeFocused();
+  await samples.hover();
+  await expect(items).toHaveCount(8);
+  await samples.click();
+  await page.mouse.move(25, 400);
+  await expect(page.getByRole('menuitem')).toHaveCount(8);
+  await expect(page.getByRole('menuitem', { name: '条件式を簡潔に' })).toBeVisible();
+  await page.screenshot({ animations: 'disabled', path: 'test-results/e-00-samples-ja.png' });
+  await page.getByRole('menuitem', { name: '条件式を簡潔に' }).click();
+  await expect(request).toHaveValue(/^承認条件は維持。\n[\s\S]*null/);
+  await expect(request).toBeFocused();
+  await page.keyboard.insertText('追記');
+  await expect(request).toHaveValue(/追記$/);
+  await request.fill(desiredChange);
+  await expect(copy).toBeEnabled();
+  await expectProgress(page, 2, [1]);
+  await page.screenshot({ animations: 'disabled', path: 'test-results/e-01-request-ja.png' });
+  await copy.click();
+  await expect.poll(() => page.evaluate(() => window.testEditor.opened.length)).toBe(1);
+  await expect(clipboard).toBeEnabled();
+  const opened = await page.evaluate(() => window.testEditor.opened);
+  await expectProgress(page, 3, [1, 2]);
+  await expect(request).toHaveValue(desiredChange);
+  expect(await sectionPositions(page)).toEqual(positions);
+  await workflow(page).screenshot({
+    animations: 'disabled',
+    path: 'test-results/workflow-sent-pane-ja.png',
+  });
+  await page.screenshot({ animations: 'disabled', path: 'test-results/e-02-waiting-ja.png' });
+
+  await page.evaluate(() => {
+    window.testEditor.failPaste = true;
+  });
+  await clipboard.click();
+  const field = page.getByRole('textbox', { name: 'チャットの回答', exact: true });
+  await expect(field).toBeVisible();
+  await page.screenshot({ animations: 'disabled', path: 'test-results/e-03-manual-paste-ja.png' });
+  await field.fill(invalidAnswer);
+  await page.getByRole('button', { name: '変更を確認', exact: true }).click();
+  const pathError = page.getByText(/変更先のパスが無効です/);
+  await expect(pathError).toBeVisible();
+  await expectProgress(page, 3, [1, 2]);
+  await expect(repair).toBeVisible();
+  await page.screenshot({ animations: 'disabled', path: 'test-results/e-04-invalid-path-ja.png' });
+  expect(await exported(page)).toBe(text);
+
+  await page.evaluate(() => {
+    window.testEditor.failCopy = true;
+  });
+  await repair.click();
+  const repairPrompt = page.getByRole('textbox', { name: 'プロンプト全文', exact: true });
+  await expect(repairPrompt).toBeVisible();
+  await page.screenshot({ animations: 'disabled', path: 'test-results/e-04b-manual-copy-ja.png' });
+  expect(await repairPrompt.inputValue()).toContain(missingPath);
+  expect(await repairPrompt.inputValue()).toContain(desiredChange);
+  expect(await page.evaluate(() => window.testEditor.opened)).toEqual(opened);
+  await page.evaluate(() => {
+    window.testEditor.failCopy = false;
+  });
+  await step(page, 3).getByRole('button', { name: 'もう一度コピー', exact: true }).click();
+  await expect(page.getByText('コピーしました', { exact: true })).toBeVisible();
+  expect(await page.evaluate(() => window.testEditor.opened)).toEqual(opened);
+
+  await page.evaluate((reply) => {
+    window.testEditor.failPaste = false;
+    window.testEditor.prompt = reply;
+  }, invalidAnswer);
+  await clipboard.click();
+  await expect(repair).toBeEnabled();
+  await repair.click();
+  await expect(page.getByText('コピーしました', { exact: true })).toBeVisible();
+  expect(await page.evaluate(() => window.testEditor.opened)).toEqual(opened);
+  expect(await page.evaluate(() => window.testEditor.prompt)).toContain(missingPath);
+  await page.screenshot({ animations: 'disabled', path: 'test-results/e-05-repair-copied-ja.png' });
+
+  await page.evaluate((reply) => {
+    window.testEditor.prompt = reply;
+  }, validAnswer);
+  await clipboard.click();
+  await expect(review.getByText('Approval_result', { exact: true })).toBeVisible();
+  await page.screenshot({ animations: 'disabled', path: 'test-results/e-06-valid-review-ja.png' });
+  await review.getByRole('button', { name: 'キャンセル', exact: true }).click();
+  await expect(review).toBeHidden();
+  await expect(repair).toBeHidden();
+  expect(await exported(page)).toBe(text);
+
+  await page.evaluate((reply) => {
+    window.testEditor.prompt = reply;
+  }, invalidAnswer);
+  await clipboard.click();
+  await expect(repair).toBeVisible();
+  await page.getByRole('button', { name: '依頼を編集', exact: true }).click();
+  await request.fill(revisedRequest);
+  await expect(repair).toBeHidden();
+  await copy.click();
+  await expect.poll(() => page.evaluate(() => window.testEditor.opened.length)).toBe(2);
+  const freshPrompt = await page.evaluate(() => window.testEditor.prompt);
+  expect(freshPrompt).toContain(revisedRequest);
+  expect(freshPrompt).not.toContain('\nPREVIOUS ANSWER / LOCAL ERROR\n');
+
+  await page.evaluate((reply) => {
+    window.testEditor.prompt = reply;
+  }, validAnswer);
+  await clipboard.click();
+  await review.getByRole('button', { name: 'エディターに適用', exact: true }).click();
+  await expect(page.getByRole('navigation', { name: '適用した変更' })).toBeVisible();
+  await expect(
+    page.locator('.monaco-diff-editor .line-insert, .monaco-diff-editor .char-insert').first(),
+  ).toBeVisible();
+  await expect(page.locator('.editor-workflow [role=alert]')).toHaveCount(0);
+  await expectProgress(page, 4, [1, 2, 3]);
+  await expect(request).toHaveValue(revisedRequest);
+  await expect(request).toBeEditable();
+  await expect(step(page, 4)).toBeInViewport({ ratio: 1 });
+  expect(await sectionPositions(page)).toEqual(positions);
+  await workflow(page).screenshot({
+    animations: 'disabled',
+    path: 'test-results/workflow-applied-pane-ja.png',
+  });
+  await page.screenshot({ animations: 'disabled', path: 'test-results/e-07-applied-ja.png' });
+  expect(JSON.parse(await exported(page))).toEqual({
+    ...initial,
+    actions: { Approval_result: initial.actions.Before },
+  });
+  await page.getByRole('button', { name: '依頼を編集', exact: true }).click();
+  await expect(request).toHaveValue(revisedRequest);
+  const after = JSON.parse(await exported(page));
+  await request.fill('入力を更新');
+  await expectProgress(page, 2, [1]);
+  await expect(step(page, 4).getByRole('button', { name: '変更をアップロード' })).toBeEnabled();
+  await copy.click();
+  await expect
+    .poll(() => page.evaluate(() => window.testEditor.prompt))
+    .toContain(JSON.stringify(after));
+  const second = JSON.stringify({
+    baseSha256: createHash('sha256').update(JSON.stringify(after)).digest('hex'),
+    summary: '入力を更新',
+    patch: [{ op: 'replace', path: '/actions/Approval_result/inputs', value: 'second' }],
+  });
+  await page.evaluate((value) => {
+    window.testEditor.prompt = value;
+  }, second);
+  await clipboard.click();
+  await review.getByRole('button', { name: 'エディターに適用', exact: true }).click();
+  expect(JSON.parse(await exported(page)).actions.Approval_result.inputs).toBe('second');
+  await page.getByRole('button', { name: '元に戻す', exact: true }).click();
+  expect(JSON.parse(await exported(page))).toEqual(after);
+  expect(f.writes).toEqual([]);
+  expect(f.external).toEqual([]);
+});
+
+test('recopy keeps the same chat and all four steps complete only after verified upload', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  const f = await fixture(page);
+  await page.screenshot({ animations: 'disabled', path: 'test-results/workflow-wide-ja.png' });
+  await step(page, 1)
+    .getByRole('textbox', { name: '変更したい内容を入力' })
+    .fill('Before を After に変更');
+  await step(page, 2).getByRole('button', { name: 'コピーしてチャットを開く' }).click();
+  await expectProgress(page, 3, [1, 2]);
+  const original = await page.evaluate(() => {
+    const prompt = window.testEditor.prompt;
+    window.testEditor.prompt = '';
+    return prompt;
+  });
+  expect(original).toContain('Before を After に変更');
+  await step(page, 2).getByRole('button', { name: 'チャット設定' }).click();
+  await page.getByRole('combobox', { name: 'AIチャット' }).selectOption('chatgpt');
+  await page.keyboard.press('Escape');
+  await expect(step(page, 2)).toContainText('ChatGPT');
+  await expect(step(page, 3)).toContainText('Copilot');
+  await expect(step(page, 3).getByRole('link')).toHaveAttribute(
+    'href',
+    'https://m365.cloud.microsoft/chat',
+  );
+  await page.evaluate(() => {
+    window.testEditor.failCopy = true;
+  });
+  await step(page, 2).getByRole('button', { name: '依頼をもう一度コピー' }).click();
+  await expect(step(page, 2).getByRole('textbox')).toHaveValue(original);
+  await page.evaluate(() => {
+    window.testEditor.failCopy = false;
+  });
+
+  await step(page, 2).getByRole('button', { name: '依頼をもう一度コピー' }).click();
+  await expect.poll(() => page.evaluate(() => window.testEditor.prompt)).toBe(original);
+  expect(await page.evaluate(() => window.testEditor.opened.length)).toBe(1);
+  await acceptAnswer(page, answer);
+  await expectProgress(page, 4, [1, 2, 3]);
+  expect(f.writes).toHaveLength(0);
+  await uploadEdits(page);
+  await expectProgress(page, null, [1, 2, 3, 4]);
+  await expect(step(page, 4)).toContainText('保存済み · 送信した内容と一致');
+  await expect(page.locator('.editor-identity time')).toHaveAttribute(
+    'datetime',
+    '2026-11-19T04:50:00Z',
+  );
+  await page.screenshot({ animations: 'disabled', path: 'test-results/workflow-complete-ja.png' });
+  await workflow(page).screenshot({
+    animations: 'disabled',
+    path: 'test-results/workflow-complete-pane-ja.png',
+  });
+  expect(f.writes).toHaveLength(1);
+  expect(f.external).toEqual([]);
+});
+
+test('copy finishing after leaving the editor cannot open a chat for the old session', async ({
+  page,
+}) => {
+  await fixture(page);
+  await page.getByRole('textbox', { name: '変更したい内容を入力', exact: true }).fill('Rename');
+  await page.evaluate(() => {
+    window.testEditor.delayCopy = true;
+  });
+  await page.getByRole('button', { name: 'コピーしてチャットを開く', exact: true }).first().click();
+  await expect.poll(() => page.evaluate(() => window.testEditor.finishCopy !== null)).toBe(true);
+  await page.getByRole('button', { name: 'フロー一覧へ戻る', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'フロー', exact: true })).toBeVisible();
+  await page.evaluate(() => window.testEditor.finishCopy?.());
+  expect(await page.evaluate(() => window.testEditor.opened)).toEqual([]);
+});
+
+test('custom chat edits remain local until a valid address is confirmed', async ({ page }) => {
+  const f = await fixture(page);
+  const gear = page.getByRole('button', { name: 'チャット設定' });
+  const select = page.getByRole('combobox', { name: 'AIチャット' });
+  const field = page.getByRole('textbox', { name: 'チャットのHTTPS URL' });
+  const save = page.getByRole('button', { name: 'アドレスを保存' });
+  await gear.click();
+  await select.selectOption('gemini');
+  await select.selectOption('custom');
+  await field.fill('http://example.test');
+  await expect(save).toBeDisabled();
+  await expect(page.locator('.chat-address').getByRole('alert')).toContainText('HTTPS');
+  await page.keyboard.press('Escape');
+  await expect(step(page, 2)).toContainText('Gemini');
+  await gear.click();
+  await expect(select).toHaveValue('gemini');
+  await select.selectOption('custom');
+  await field.fill('chat.example.test/assistant');
+  await field.press('Enter');
+  await expect(step(page, 2)).toContainText('chat.example.test');
+  await gear.click();
+  await field.fill('another.example.test');
+  await page.keyboard.press('Escape');
+  await page.reload();
+  await expect(step(page, 2)).toContainText('chat.example.test');
+  await page.locator('#ai-request').fill('確認');
+  await step(page, 2).getByRole('button', { name: 'コピーしてチャットを開く' }).click();
+  await expect
+    .poll(() => page.evaluate(() => window.testEditor.opened))
+    .toEqual(['https://chat.example.test/assistant']);
+  expect(f.external).toEqual([]);
+});
+
+test('failed document reload offers one retry and restores an editable Monaco session', async ({
+  page,
+}) => {
+  const errors: string[] = [];
+  page.on('console', (message) => {
+    if (message.type() === 'error' && !message.text().startsWith('Failed to load resource'))
+      errors.push(message.text());
+  });
+  page.on('pageerror', (error) => errors.push(error.message));
+  const { writes } = await fixture(page);
+  await page.route(
+    '**/api/document',
+    (route) => route.fulfill({ status: 503, json: { error: 'MICROSOFT_UNAVAILABLE' } }),
+    { times: 1 },
+  );
+  await page.getByRole('button', { name: '再読み込み', exact: true }).click();
+  await expect(page.getByRole('alert').filter({ hasText: 'Microsoft' })).toBeVisible();
+  await expect(page.locator('.monaco-host:visible')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '元に戻す' })).toHaveCount(0);
+  await page.getByRole('button', { name: '再試行', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Approval' })).toBeVisible();
+  await expect(page.getByRole('alert').filter({ hasText: 'Microsoft' })).toHaveCount(0);
+  const changed = text.replace('original', 'retried');
+  await edit(page, changed);
+  expect(await exported(page)).toBe(changed);
+  expect(errors).toEqual([]);
+  expect(writes).toEqual([]);
+});
+
+test('long definitions keep editor settings, the responsive minimap and the chat preference', async ({
+  page,
+}) => {
+  await fixture(page);
+  const undoButton = page.getByRole('button', { name: '元に戻す', exact: true });
+  const redoButton = page.getByRole('button', { name: 'やり直す', exact: true });
+  await expect(undoButton).toBeDisabled();
+  await expect(redoButton).toBeDisabled();
+  const monacoMetrics = await page.evaluate(() => ({
+    originalNumbers: document.querySelectorAll('.original-in-monaco-diff-editor .line-numbers')
+      .length,
+    revertIcons: document.querySelectorAll(
+      '.monaco-diff-editor .codicon-discard, .monaco-diff-editor .diff-gutter-revert',
+    ).length,
+    originalPaneWidth:
+      document.querySelector('.original-in-monaco-diff-editor')?.getBoundingClientRect().width ??
+      -1,
+  }));
+  expect(monacoMetrics.originalNumbers).toBe(0);
+  expect(monacoMetrics.revertIcons).toBe(0);
+  expect(monacoMetrics.originalPaneWidth).toBeLessThanOrEqual(8);
+  const chatSettings = page.getByRole('button', { name: 'チャット設定', exact: true });
+  const chat = page.getByRole('combobox', { name: 'AIチャット', exact: true });
+  await chatSettings.click();
+  await chat.selectOption('gemini');
+  await expect(page.locator('.workflow-popover')).toHaveCSS('opacity', '1');
+  await page.screenshot({
+    animations: 'disabled',
+    path: 'test-results/workflow-chat-settings-ja.png',
+  });
+  await page.keyboard.press('Escape');
+  await expect(chat).toBeHidden();
+  const long = {
+    ...initial,
+    actions: Object.fromEntries(
+      Array.from({ length: 35 }, (_, i) => [`Action${i}`, { type: 'Compose', inputs: i }]),
+    ),
+  };
+  await edit(page, JSON.stringify(long, null, 2));
+  await expect
+    .poll(() =>
+      page
+        .locator('.minimap')
+        .evaluateAll((elements) =>
+          elements.some((element) => element.getBoundingClientRect().width > 0),
+        ),
+    )
+    .toBe(true);
+  await page.screenshot({ path: 'test-results/editor-ja.png', fullPage: true });
+  const longText = await exported(page);
+  const settings = page.getByRole('dialog', { name: '表示設定' });
+  const openSettings = page.getByRole('button', { name: '表示設定', exact: true });
+  await page
+    .locator('.editor-toolbar')
+    .screenshot({ path: 'test-results/editor-icon-toolbar-ja.png' });
+  await openSettings.focus();
+  await expect(page.getByText('表示設定', { exact: true }).filter({ visible: true })).toBeVisible();
+  await openSettings.press('Enter');
+  await expect(settings.getByLabel('文字サイズ')).toBeFocused();
+  await settings.getByLabel('文字サイズ').selectOption('18');
+  await settings.getByLabel('空白文字の表示').selectOption('all');
+  await settings.getByLabel('長い行を折り返す').check();
+  await settings.getByLabel('行番号').uncheck();
+  await settings.getByLabel('ミニマップ').uncheck();
+  await expect(page.locator('.minimap:visible')).toHaveCount(0);
+  await settings.getByLabel('ミニマップ').check();
+  await settings.screenshot({ path: 'test-results/editor-display-settings-ja.png' });
+  await page.screenshot({ path: 'test-results/editor-settings-with-code-ja.png' });
+  await page.keyboard.press('Escape');
+  await expect(openSettings).toBeFocused();
+  const modifiedLines = page.locator('.modified-in-monaco-diff-editor .view-lines').first();
+  await expect(modifiedLines).toHaveCSS('font-size', '18px');
+  await expect(page.getByRole('button', { name: '元に戻す', exact: true })).toBeEnabled();
+  await page.getByRole('button', { name: '元に戻す', exact: true }).click();
+  expect(await exported(page)).toBe(text);
+  await expect(page.getByRole('button', { name: 'やり直す', exact: true })).toBeEnabled();
+  await page.getByRole('button', { name: 'やり直す', exact: true }).click();
+  expect(await exported(page)).toBe(longText);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await selectLocale(page, 'th');
+  await page.getByRole('button', { name: 'ตั้งค่าการแสดงผล', exact: true }).click();
+  const thaiSettings = page.getByRole('dialog', { name: 'ตั้งค่าการแสดงผล' });
+  await expect(thaiSettings.getByLabel('ตัดบรรทัดยาว')).toBeChecked();
+  await expect(thaiSettings.getByLabel('เลขบรรทัด')).not.toBeChecked();
+  await thaiSettings.evaluate(async (surface) => {
+    await Promise.allSettled(surface.getAnimations().map((animation) => animation.finished));
+  });
+  await page.screenshot({ path: 'test-results/editor-display-settings-th-narrow.png' });
+  await thaiSettings.getByRole('button', { name: 'ปิด', exact: true }).click();
+  await expect(page.locator('.minimap:visible')).toHaveCount(0);
+  expect(await exported(page)).toBe(longText);
+  await page.screenshot({ path: 'test-results/editor-long-th-compact.png', fullPage: true });
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await selectLocale(page, 'ja');
+  await expect(page.locator('.minimap:visible')).not.toHaveCount(0);
+  await page.getByRole('button', { name: '再読み込み', exact: true }).click();
+  const reloadDialog = page.locator('dialog.leave-dialog[open]');
+  await expect(reloadDialog).toBeVisible();
+  await reloadDialog.getByRole('button', { name: '変更を破棄して離れる', exact: true }).click();
+  await expect(page.getByRole('button', { name: '変更をアップロード' })).toBeDisabled();
+  await chatSettings.click();
+  await expect(chat).toHaveValue('gemini');
+  await page.keyboard.press('Escape');
+  await page.reload();
+  await openSettings.click();
+  await expect(settings.getByLabel('文字サイズ')).toHaveValue('18');
+  await expect(settings.getByLabel('空白文字の表示')).toHaveValue('all');
+  await settings.getByRole('button', { name: '既定値に戻す' }).click();
+  await expect(settings.getByLabel('文字サイズ')).toHaveValue('14');
+  await expect(settings.getByLabel('長い行を折り返す')).not.toBeChecked();
+  await settings.getByRole('button', { name: '閉じる' }).click();
+  await page.setViewportSize({ width: 640, height: 900 });
+  await expect
+    .poll(() => page.evaluate(() => document.documentElement.scrollWidth))
+    .toBeLessThanOrEqual(640);
+  await page.screenshot({ path: 'test-results/editor-ja-narrow.png', fullPage: true });
+});
+
+test('one live outline reveals exact actions and adds advisory context without changing JSON', async ({
+  page,
+}) => {
+  await fixture(page);
+  const name = '日本語の非常に長いアクション名และชื่อภาษาไทยที่ยาวมาก';
+  const value = JSON.stringify(
+    {
+      ...initial,
+      actions: {
+        Container: {
+          type: 'If',
+          actions: {
+            [name]: {
+              type: 'Compose',
+              runAfter: { Missing: ['Succeeded'] },
+              inputs: { actions: { PayloadOnly: {} } },
+            },
+          },
+          else: { actions: { SameBranch: { type: 'Compose' } } },
+        },
+      },
+    },
+    null,
+    2,
+  );
+  await edit(page, value);
+  const openOutline = page.getByRole('button', { name: 'アクション一覧', exact: true });
+  const openChecks = page.getByRole('button', { name: 'ローカル検査 1', exact: true });
+  await expect(openChecks).toHaveText('1');
+  const countNameAxe = await new AxeBuilder({ page })
+    .include('.editor-analysis-tools')
+    .withRules(['label-content-name-mismatch'])
+    .analyze();
+  expect(countNameAxe.violations).toEqual([]);
+  const outline = page.locator('.action-outline');
+  const modified = page.getByRole('textbox', { name: '編集後の定義', exact: true });
+  await page.getByRole('button', { name: '再読み込み', exact: true }).focus();
+  await page.keyboard.press('Tab');
+  await expect(openOutline).toBeFocused();
+  await expect(outline).toBeVisible();
+  await page.keyboard.press('Tab');
+  await expect(openChecks).toBeFocused();
+  await expect(outline).toBeHidden();
+  await page.keyboard.press('Shift+Tab');
+  await expect(outline).toBeVisible();
+  await page.keyboard.press('Enter');
+  await expect(outline.getByRole('button', { name: 'Container', exact: true })).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(outline.getByRole('button', { name, exact: true })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(openOutline).toBeFocused();
+  await expect(outline).toBeHidden();
+  await page.keyboard.press('Tab');
+  await expect(openChecks).toBeFocused();
+  await modified.focus();
+  await openOutline.hover();
+  await expect(outline).toBeVisible();
+  await expect(modified).toBeFocused();
+  await page.mouse.move(28, 400);
+  await expect(page.locator('.action-outline')).toBeHidden();
+  await openOutline.click();
+  await expect(page.getByRole('heading', { name: 'アクション（3）', exact: true })).toBeVisible();
+  await expect(outline.getByRole('button')).toHaveCount(3);
+  expect(
+    await outline
+      .getByRole('button', { name, exact: true })
+      .evaluate((node) => node.scrollWidth <= node.clientWidth),
+  ).toBe(true);
+  await page.screenshot({
+    path: 'test-results/outline-ja.png',
+    fullPage: true,
+    animations: 'disabled',
+  });
+  await outline.getByRole('button', { name, exact: true }).click();
+  await expect(outline).toBeHidden();
+  await expect(modified).toBeFocused();
+  await expect
+    .poll(() =>
+      modified.evaluate((element) => {
+        const context = (
+          element as HTMLElement & {
+            editContext: { text: string; selectionStart: number; selectionEnd: number };
+          }
+        ).editContext;
+        return context.text.slice(context.selectionStart, context.selectionEnd);
+      }),
+    )
+    .toBe(JSON.stringify(name));
+  const request = page.getByRole('textbox', { name: '変更したい内容を入力', exact: true });
+  await request.fill('Keep the business intent');
+  await openChecks.click();
+  await page.screenshot({
+    path: 'test-results/checks-ja.png',
+    fullPage: true,
+    animations: 'disabled',
+  });
+  await page.getByRole('button', { name: '修正依頼に追加', exact: true }).click();
+  await expect(request).toBeFocused();
+  await expect(request).toHaveValue(
+    /^Keep the business intent[\s\S]*RUN_AFTER_TARGET_MISSING[\s\S]*\/actions\/Container\/actions\//,
+  );
+  expect(await exported(page)).toBe(value);
+  await page.screenshot({ path: 'test-results/assistance-ja.png', fullPage: true });
+  await selectLocale(page, 'th');
+  await expect(page.locator('#ai-request')).toHaveValue(/Keep the business intent/);
+  expect(await exported(page)).toBe(value);
+  await page.getByRole('button', { name: 'รายการแอ็กชัน' }).click();
+  await expect(outline.getByRole('button', { name, exact: true })).toBeVisible();
+  await page.locator('.editor-assistance:visible').evaluate(async (surface) => {
+    await Promise.allSettled(surface.getAnimations().map((animation) => animation.finished));
+  });
+  const scan = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21aa']).analyze();
+  expect(scan.violations).toEqual([]);
+  await page.setViewportSize({ width: 640, height: 900 });
+  await expect
+    .poll(() => page.evaluate(() => document.documentElement.scrollWidth))
+    .toBeLessThanOrEqual(640);
+  await page.screenshot({ path: 'test-results/assistance-th-narrow.png', fullPage: true });
+  await page.keyboard.press('Escape');
+  await selectLocale(page, 'ja');
+  await edit(page, '{');
+  await openOutline.click();
+  await expect(
+    page.getByText('JSONの構文や構造を直すと、アクション一覧とローカル検査が再開されます。'),
+  ).toBeVisible();
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: '元に戻す', exact: true }).click();
+  await openOutline.click();
+  await expect(page.getByRole('heading', { name: 'アクション（3）', exact: true })).toBeVisible();
+});
+
+test('recurrence settings preserve clock and advanced data in one undo transaction', async ({
+  page,
+}) => {
+  await fixture(page);
+  const recurrence = page.getByRole('button', { name: '繰り返し設定', exact: true });
+  await expect(recurrence).toHaveCount(0);
+  const value = JSON.stringify(
+    {
+      ...initial,
+      triggers: {
+        Schedule: {
+          type: 'Recurrence',
+          recurrence: {
+            frequency: 'Week',
+            interval: 1,
+            startTime: '2026-10-01T09:00:00',
+            timeZone: 'SE Asia Standard Time',
+            schedule: { weekDays: ['Monday'], hours: 9, future: true },
+          },
+          evaluatedRecurrence: { keep: 'exact' },
+        },
+      },
+    },
+    null,
+    2,
+  );
+  await edit(page, value);
+  await recurrence.click();
+  await expect(page.getByRole('button', { name: 'schedule.hours をJSONで開く' })).toContainText(
+    '9',
+  );
+  await expect(page.getByRole('dialog')).toContainText('Bangkok');
+  const interval = page.getByRole('spinbutton');
+  await interval.fill('72');
+  await expect(page.getByRole('button', { name: '設定を適用', exact: true })).toBeDisabled();
+  await interval.fill('2');
+  await expect(page.getByRole('button', { name: '設定を適用', exact: true })).toBeEnabled();
+  await page.screenshot({
+    path: 'test-results/recurrence-ja.png',
+    fullPage: true,
+    animations: 'disabled',
+  });
+  await page.getByRole('button', { name: '設定を適用', exact: true }).click();
+  expect(await exported(page)).toBe(value.replace('"interval": 1', '"interval": 2'));
+  await selectLocale(page, 'th');
+  await page.getByRole('button', { name: 'ตั้งค่าการเกิดซ้ำ', exact: true }).click();
+  await expect(interval).toHaveValue('2');
+  await page.screenshot({ path: 'test-results/recurrence-th.png', fullPage: true });
+  await page.getByRole('button', { name: 'ยกเลิก', exact: true }).click();
+  await selectLocale(page, 'ja');
+  await page.getByRole('button', { name: '元に戻す', exact: true }).click();
+  expect(await exported(page)).toBe(value);
+  await recurrence.click();
+  await expect(interval).toHaveValue('1');
+  const start = page.getByLabel('開始日時（西暦）', { exact: true });
+  await start.fill('2026-10-02T14:30');
+  await page.getByLabel('タイムゾーン（Windows ID）', { exact: true }).fill('Tokyo Standard Time');
+  await page.getByRole('checkbox', { name: '金曜日', exact: true }).check();
+  await page.getByRole('button', { name: '設定を適用', exact: true }).click();
+  const updated = JSON.parse(await exported(page));
+  expect(updated.triggers.Schedule.recurrence.startTime).toBe('2026-10-02T14:30:00');
+  expect(updated.triggers.Schedule.recurrence.timeZone).toBe('Tokyo Standard Time');
+  expect(updated.triggers.Schedule.recurrence.schedule).toEqual({
+    weekDays: ['Monday', 'Friday'],
+    hours: 9,
+    future: true,
+  });
+  expect(updated.triggers.Schedule.evaluatedRecurrence).toEqual({ keep: 'exact' });
+  await page.getByRole('button', { name: '元に戻す', exact: true }).click();
+  expect(await exported(page)).toBe(value);
+  await selectLocale(page, 'en');
+  await page.getByRole('button', { name: 'Recurrence settings', exact: true }).click();
+  const scan = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21aa']).analyze();
+  expect(scan.violations).toEqual([]);
+  await page.setViewportSize({ width: 640, height: 900 });
+  await expect
+    .poll(() => page.evaluate(() => document.documentElement.scrollWidth))
+    .toBeLessThanOrEqual(640);
+  await page.screenshot({ path: 'test-results/recurrence-en-narrow.png', fullPage: true });
+});
+
+test('trigger details identify live Modified triggers and open the selected schedule', async ({
+  page,
+}) => {
+  const f = await fixture(page);
+  const manual = { ManualStart: { type: 'Request', kind: 'Button' } };
+  const http = { WebRequest: { type: 'Request', kind: 'Http' } };
+  const connector = {
+    MailReceived: {
+      type: 'OpenApiConnectionNotification',
+      inputs: {
+        host: {
+          apiId: '/providers/Microsoft.PowerApps/apis/shared_office365',
+          operationId: 'OnNewEmailV3',
+        },
+      },
+    },
+  };
+  const schedule = { type: 'Recurrence', recurrence: { frequency: 'Day', interval: 1 } };
+  await edit(page, JSON.stringify({ ...initial, triggers: manual }));
+  const manualButton = page.getByRole('button', { name: '手動', exact: true });
+  await manualButton.press('Enter');
+  await expect(page.getByRole('group', { name: 'トリガー（1）' })).toContainText('ManualStart');
+  await page.keyboard.press('Escape');
+  await edit(page, JSON.stringify({ ...initial, triggers: http }));
+  await expect(page.getByRole('button', { name: 'HTTP リクエスト', exact: true })).toBeVisible();
+  await expect(manualButton).toHaveCount(0);
+  const value = JSON.stringify(
+    {
+      ...initial,
+      triggers: { ...manual, ...http, ...connector, Early: schedule, Late: schedule },
+    },
+    null,
+    2,
+  );
+  await edit(page, value);
+  const triggers = page.getByRole('button', { name: 'トリガー（5）', exact: true });
+  await triggers.press('Enter');
+  const details = page.getByRole('group', { name: 'トリガー（5）' });
+  await expect(details.getByRole('button', { name: 'Early の繰り返し設定' })).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(details.getByRole('button', { name: 'Late の繰り返し設定' })).toBeFocused();
+  await expect(details.getByRole('listitem')).toHaveCount(5);
+  await expect(details.getByRole('listitem').filter({ hasText: 'WebRequest' })).toContainText(
+    'HTTP リクエスト',
+  );
+  await expect(details.getByRole('listitem').filter({ hasText: 'MailReceived' })).toContainText(
+    'shared_office365 · OnNewEmailV3',
+  );
+  await page.screenshot({ path: 'test-results/editor-triggers-ja.png', animations: 'disabled' });
+  await page.setViewportSize({ width: 390, height: 844 });
+  const toolbar = page.locator('.editor-toolbar');
+  await expect(toolbar.getByRole('heading', { name: 'Approval' })).toBeVisible();
+  const toolRows = await toolbar
+    .getByRole('button')
+    .evaluateAll(
+      (buttons) =>
+        new Set(
+          buttons
+            .filter((button) => !button.closest('.editor-assistance'))
+            .map((button) => Math.round(button.getBoundingClientRect().top)),
+        ).size,
+    );
+  expect(toolRows).toBe(1);
+  await expect
+    .poll(() => page.evaluate(() => document.documentElement.scrollWidth))
+    .toBeLessThanOrEqual(390);
+  await page.screenshot({
+    path: 'test-results/editor-triggers-ja-narrow.png',
+    animations: 'disabled',
+  });
+  await details.getByRole('button', { name: 'Late の繰り返し設定', exact: true }).click();
+  const scheduleDialog = page.getByRole('dialog', { name: '繰り返し設定' });
+  await expect(scheduleDialog.getByRole('heading', { name: 'Late', exact: true })).toBeVisible();
+  await expect(scheduleDialog.getByRole('heading', { name: 'Early', exact: true })).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await expect(triggers).toBeFocused();
+  expect(await exported(page)).toBe(value);
+  expect(f.writes).toEqual([]);
+});
+
+test('recurrence settings keep mixed stored hours and link to the original JSON', async ({
+  page,
+}) => {
+  const value = JSON.stringify(
+    {
+      ...initial,
+      triggers: {
+        Schedule: {
+          type: 'Recurrence',
+          recurrence: { frequency: 'Week', interval: 1, schedule: { hours: [9, '15'] } },
+        },
+      },
+    },
+    null,
+    2,
+  );
+  const f = await fixture(page, 'writable', false, value);
+  const recurrence = page.getByRole('button', { name: '繰り返し設定', exact: true });
+  await recurrence.click();
+  const raw = page.getByRole('button', { name: 'schedule.hours をJSONで開く' });
+  await expect(raw).toContainText('"15"');
+  await page.getByRole('spinbutton').fill('2');
+  await page.getByRole('button', { name: '設定を適用', exact: true }).click();
+  expect(await exported(page)).toBe(value.replace('"interval": 1', '"interval": 2'));
+  await recurrence.click();
+  await raw.click();
+  await expect(page.getByRole('textbox', { name: '編集後の定義' })).toBeFocused();
+  expect(f.writes).toEqual([]);
+});
+
+test('static expression findings use the existing fix handoff and preserve repeated occurrences', async ({
+  page,
+}) => {
+  const errors: string[] = [];
+  page.on('console', (message) => {
+    if (message.type() === 'error') errors.push(message.text());
+  });
+  await fixture(page);
+  await edit(
+    page,
+    JSON.stringify(
+      {
+        ...initial,
+        actions: {
+          Use: {
+            type: 'Compose',
+            inputs: [
+              "@outputs('Missing')",
+              "@outputs('Missing')",
+              "@variables('Undeclared')",
+              "@@outputs('Literal')",
+            ],
+          },
+        },
+      },
+      null,
+      2,
+    ),
+  );
+  const marks = page.locator('.modified .squiggly-error');
+  await expect(marks.first()).toBeVisible();
+  await expect(page.locator('.modified .flowslate-action').first()).toContainText('Use');
+  await expect(page.locator('.modified .flowslate-structure').first()).toBeVisible();
+  await page.getByRole('button', { name: 'ローカル検査 3', exact: true }).click();
+  await expect(
+    page.getByRole('button', {
+      name: '式が参照しているアクションが見つかりません：Missing',
+      exact: true,
+    }),
+  ).toHaveCount(2);
+  await expect(
+    page.getByRole('button', { name: '変数の初期化が見つかりません：Undeclared', exact: true }),
+  ).toBeVisible();
+  await page.getByRole('button', { name: '修正依頼に追加', exact: true }).last().click();
+  await expect(
+    page.getByRole('textbox', { name: '変更したい内容を入力', exact: true }),
+  ).toContainText('Undeclared');
+  await edit(page, text);
+  await expect(marks).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test('invalid graph structure points back to JSON without drawing a plausible connection', async ({
+  page,
+}) => {
+  const malformed = JSON.stringify(
+    {
+      ...initial,
+      actions: {
+        ...initial.actions,
+        Send: { type: 'Compose', inputs: 'go', runAfter: { Before: 'Succeeded' } },
+      },
+    },
+    null,
+    2,
+  );
+  const f = await fixture(page, 'writable', false, malformed);
+  const graph = page.getByRole('button', { name: 'フロー図', exact: true });
+  await graph.click();
+  const location = page.getByRole('button', { name: '/actions/Send/runAfter/Before' });
+  await expect(location).toBeVisible();
+  await expect(page.locator('.graph-workbench')).toBeHidden();
+  expect((await page.locator('.graph-dialog').boundingBox())?.height).toBeLessThan(300);
+  await location.click();
+  await expect(page.getByRole('textbox', { name: '編集後の定義' })).toBeFocused();
+  expect(await exported(page)).toBe(malformed);
+  await edit(page, text);
+  await graph.click();
+  await expect(page.getByRole('radio', { name: '変更後', exact: true })).toBeChecked();
+  await expect(page.getByRole('button', { name: '全体を表示' })).toBeEnabled();
+  await page.keyboard.press('Escape');
+  expect(f.writes).toEqual([]);
+});
+
+test('actual graph canvas shares compare geometry and preserves selection source edits and locale', async ({
+  page,
+}) => {
+  test.setTimeout(60_000);
+  let workers = 0;
+  const errors: string[] = [];
+  page.on('worker', (worker) => {
+    if (worker.url().includes('elk-worker')) workers++;
+  });
+  page.on('pageerror', (error) => errors.push(error.message));
+  const longName = '海外経費の承認結果を申請者と経理担当者に通知する・แจ้งผลการอนุมัติค่าใช้จ่าย';
+  const original = {
+    ...initial,
+    triggers: { Start: { type: 'Request' } },
+    actions: {
+      Scope: {
+        type: 'Scope',
+        actions: {
+          Condition: {
+            type: 'If',
+            expression: { equals: [true, true] },
+            actions: { [longName]: { type: 'Compose', inputs: 'before' } },
+            else: { actions: {} },
+          },
+        },
+      },
+      Finish: { type: 'Compose', inputs: 'end', runAfter: { Scope: ['Succeeded'] } },
+    },
+  };
+  const originalText = JSON.stringify(original, null, 2);
+  const f = await fixture(page, 'writable', false, originalText);
+  const modified = structuredClone(original);
+  modified.actions.Scope.actions.Condition.actions[longName].inputs = 'after';
+  const changed = {
+    ...modified,
+    actions: {
+      Scope: modified.actions.Scope,
+      承認結果を記録: { type: 'Compose', inputs: 'new', runAfter: { Scope: ['Succeeded'] } },
+    },
+  };
+  const modifiedText = JSON.stringify(changed, null, 2);
+  await edit(page, modifiedText);
+  expect(workers).toBe(0);
+  const openGraph = () =>
+    page.getByRole('button', { name: /^(フロー図|Flow diagram|แผนภาพโฟลว์)$/ }).click();
+  const closeGraph = () => page.getByRole('dialog').press('Escape');
+  const changeLocale = async (locale: 'ja' | 'th' | 'en') => {
+    await closeGraph();
+    await selectLocale(page, locale);
+    await openGraph();
+  };
+  const assertSelection = async (name: string, key: string) => {
+    await expect(page.getByRole('dialog')).toBeHidden();
+    const input = page.getByRole('textbox', { name, exact: true });
+    await expect(input).toBeFocused();
+    await expect
+      .poll(() =>
+        input.evaluate((element) => {
+          const { text, selectionStart, selectionEnd } = (
+            element as HTMLElement & {
+              editContext: { text: string; selectionStart: number; selectionEnd: number };
+            }
+          ).editContext;
+          return text.slice(selectionStart, selectionEnd);
+        }),
+      )
+      .toBe(JSON.stringify(key));
+  };
+  await page.screenshot({ path: 'test-results/editor-compact-desktop-ja.png' });
+  await openGraph();
+  await expect(page.getByRole('radio', { name: '比較', exact: true })).toBeChecked();
+  await expect(page.getByRole('button', { name: '全体を表示', exact: true })).toBeEnabled();
+  await page.getByRole('radio', { name: '変更後', exact: true }).check();
+  await expect(page.getByRole('button', { name: '全体を表示', exact: true })).toBeEnabled();
+  await expect(page.getByText('フロー図を作成できませんでした。', { exact: false })).toHaveCount(0);
+  const leaf = `/actions/Scope/actions/Condition/actions/${longName}`;
+  const picker = page.getByRole('combobox', { name: 'アクションを選択', exact: true });
+  const zoom = async () => (await observeGraphs(page))[0]?.zoom;
+  const fitted = await zoom();
+  if (fitted === undefined) throw Error('No fitted graph');
+  await page.getByRole('button', { name: '拡大', exact: true }).click();
+  await expect.poll(zoom).toBeGreaterThan(fitted);
+  await page.getByRole('button', { name: '縮小', exact: true }).click();
+  await expect.poll(zoom).toBeCloseTo(fitted);
+  await page.getByRole('button', { name: '100%に戻す', exact: true }).click();
+  await expect.poll(zoom).toBe(1);
+  await page.getByRole('button', { name: '全体を表示', exact: true }).click();
+  await expect.poll(zoom).toBeCloseTo(fitted);
+  const inspector = page.locator('.graph-inspector');
+  await expect(inspector).toHaveCount(0);
+  const pick = async (name: string) => {
+    const input = page.getByRole('dialog').getByRole('combobox');
+    await input.click();
+    await input.fill(name);
+    await page
+      .getByRole('option')
+      .filter({ has: page.getByText(name, { exact: true }) })
+      .click();
+  };
+  const checkList = async (count: number) => {
+    const input = page.getByRole('dialog').getByRole('combobox');
+    await input.click();
+    await expect(page.getByRole('listbox')).toBeVisible();
+    await expect(page.getByRole('option').filter({ hasText: longName })).toHaveCount(count);
+    await input.press('Escape');
+    await expect(page.getByRole('listbox')).toHaveCount(0);
+    await expect(page.getByRole('dialog')).toBeVisible();
+  };
+  await pick('承認結果を記録');
+  await expect(inspector).toContainText('new');
+  await expect(inspector).toContainText('Scope');
+  await expect(inspector).toContainText('Succeeded');
+  await expect(inspector).toContainText('/actions/承認結果を記録');
+  await expect(inspector).toContainText('追加');
+  await page.getByRole('button', { name: '詳細を下に表示' }).click();
+  await expect(page.locator('.graph-workbench')).toHaveAttribute('data-placement', 'bottom');
+  await page.getByRole('button', { name: '詳細を非表示' }).click();
+  await expect(inspector).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '変更後のJSONへ移動' })).toBeEnabled();
+  await page.getByRole('button', { name: '詳細を左に表示' }).click();
+  await expect(inspector).toBeVisible();
+  await page.getByRole('button', { name: '全体を表示' }).click();
+  await page.screenshot({ path: 'test-results/graph-modal-desktop-ja.png' });
+  const diagram = (await observeGraphs(page))[0];
+  if (!diagram) throw Error('Missing diagram');
+  expect(
+    diagram.nodes.find((node) => node.id === '/actions/Scope/actions/Condition/else')?.empty,
+  ).toBe(true);
+  expect(
+    diagram.nodes.find((node) => node.id === '/actions/Scope/actions/Condition/actions')?.empty,
+  ).toBe(false);
+  const conditionNode = diagram.nodes.find(
+    (node) => node.id === '/actions/Scope/actions/Condition',
+  );
+  const trueBranch = diagram.nodes.find(
+    (node) => node.id === '/actions/Scope/actions/Condition/actions',
+  );
+  if (!conditionNode || !trueBranch) throw Error('Missing condition geometry');
+  expect(trueBranch.box.y1 - (conditionNode.box.y1 + conditionNode.header)).toBeGreaterThanOrEqual(
+    34,
+  );
+  const addedEdge = diagram.edges.find((edge) => edge.id.includes('/actions/承認結果を記録'));
+  expect(addedEdge?.label).toBe('+');
+  const leafNode = diagram.nodes.find((node) => node.id === leaf);
+  if (!leafNode) throw Error('Missing action');
+  await page.locator('.graph-canvas:visible').click({
+    position: {
+      x: leafNode.center.x * diagram.zoom + diagram.pan.x,
+      y: leafNode.center.y * diagram.zoom + diagram.pan.y,
+    },
+  });
+  await expect(picker).toHaveValue(longName);
+  await expect(inspector).toContainText(leaf);
+  await page.getByRole('button', { name: '変更後のJSONへ移動', exact: true }).click();
+  await assertSelection('編集後の定義', longName);
+  expect(await exported(page)).toBe(modifiedText);
+  await openGraph();
+  await pick('Scope');
+  const canvas = await page.locator('.graph-canvas canvas').first().elementHandle();
+  if (!canvas) throw Error('The actual Cytoscape canvas was not created.');
+  const expandedScene = (await observeGraphs(page))[0];
+  if (!expandedScene) throw Error('No expanded canvas scene.');
+  verifyRenderedGraphs([expandedScene]);
+  const anchorBefore = headerPoint(expandedScene, '/actions/Scope');
+  await page.getByRole('button', { name: '選択した範囲を折りたたむ', exact: true }).click();
+  await expect(page.getByRole('button', { name: '全体を表示', exact: true })).toBeEnabled();
+  await checkList(0);
+  const collapsedScene = (await observeGraphs(page))[0];
+  if (!collapsedScene) throw Error('No collapsed canvas scene.');
+  const anchorAfter = headerPoint(collapsedScene, '/actions/Scope');
+  expect(anchorAfter.zoom).toBe(anchorBefore.zoom);
+  expect(anchorAfter.x).toBeCloseTo(anchorBefore.x, 1);
+  expect(anchorAfter.y).toBeCloseTo(anchorBefore.y, 1);
+  const beforeLocale = workers;
+  await changeLocale('th');
+  await expect(page.getByRole('combobox', { name: 'เลือกแอ็กชัน', exact: true })).toHaveValue('Scope');
+  await changeLocale('en');
+  await expect(page.getByRole('combobox', { name: 'Select an action', exact: true })).toHaveValue(
+    'Scope',
+  );
+  expect(await canvas.evaluate((element) => element.isConnected)).toBe(true);
+  expect(workers).toBe(beforeLocale);
+  const beforeCompare = workers;
+  await page.getByRole('radio', { name: 'Compare', exact: true }).check();
+  await expect(page.getByRole('button', { name: 'Fit to view', exact: true })).toBeEnabled();
+  await expect(page.getByRole('img', { name: 'Before flow diagram', exact: true })).toBeVisible();
+  await expect(page.getByRole('img', { name: 'After flow diagram', exact: true })).toBeVisible();
+  expect(workers).toBe(beforeCompare);
+  const drawnComparison = await observeGraphs(page);
+  verifyRenderedGraphs(drawnComparison);
+  expect(drawnComparison).toHaveLength(2);
+  expect(drawnComparison[0]?.edges.filter((edge) => edge.grouping)).toHaveLength(2);
+  await checkList(1);
+  await pick('Finish');
+  await expect(page.getByRole('button', { name: 'Go to Before JSON', exact: true })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Go to After JSON', exact: true })).toBeDisabled();
+  await page.getByRole('button', { name: 'Go to Before JSON', exact: true }).click();
+  await assertSelection('Original definition (read-only)', 'Finish');
+  expect(await exported(page)).toBe(modifiedText);
+  await openGraph();
+  await pick(longName);
+  await expect(inspector).toContainText('before');
+  await expect(inspector).toContainText('after');
+  await changeLocale('ja');
+  await page.screenshot({ path: 'test-results/graph-compare-ja.png', fullPage: true });
+  await page.getByRole('radio', { name: '変更後', exact: true }).check();
+  await expect(page.getByRole('button', { name: '全体を表示', exact: true })).toBeEnabled();
+  await checkList(0);
+  await picker.click();
+  await picker.fill('海外経費');
+  await page.getByRole('option').filter({ hasText: longName }).click();
+  await expect(picker).toHaveValue(longName);
+  await expect(inspector).toContainText(leaf);
+  await expect(page.getByRole('button', { name: '全体を表示' })).toBeEnabled();
+  await page.getByRole('button', { name: '選択を解除' }).click();
+  await expect(inspector).toHaveCount(0);
+  await closeGraph();
+  await edit(page, '{');
+  await openGraph();
+  await expect(
+    page.getByText('この表示に必要なJSONを読み取れません。', { exact: false }),
+  ).toBeVisible();
+  const modes = page.getByRole('group', { name: '表示モード', exact: true });
+  await expect(modes.getByRole('radio', { name: '変更後', exact: true })).toBeDisabled();
+  await expect(modes.getByRole('radio', { name: '変更前', exact: true })).toBeChecked();
+  await expect(page.getByRole('button', { name: '全体を表示', exact: true })).toBeEnabled();
+  await closeGraph();
+  expect(await exported(page)).toBe('{');
+  await page.getByRole('button', { name: '元に戻す', exact: true }).click();
+  expect(await exported(page)).toBe(modifiedText);
+  await openGraph();
+  await modes.getByRole('radio', { name: '比較', exact: true }).check();
+  await expect(page.getByRole('button', { name: '全体を表示', exact: true })).toBeEnabled();
+  await changeLocale('th');
+  await page.setViewportSize({ width: 640, height: 900 });
+  await expect
+    .poll(() => page.evaluate(() => document.documentElement.scrollWidth))
+    .toBeLessThanOrEqual(640);
+  const scan = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21aa']).analyze();
+  expect(scan.violations).toEqual([]);
+  await page.screenshot({ path: 'test-results/graph-compare-th-narrow.png', fullPage: true });
+  expect(await canvas.evaluate((element) => element.isConnected)).toBe(true);
+  await closeGraph();
+  expect(await exported(page)).toBe(modifiedText);
+  expect(f.writes).toEqual([]);
+  expect(f.external).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+test('header JSON find, locale and dirty cancellation retain the same Modified document', async ({
+  page,
+}) => {
+  const flowName = '経費申請・承認後の通知 / การอนุมัติและแจ้งเตือนค่าใช้จ่าย';
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await fixture(page, 'writable', false, text, { name: flowName });
+  const assertFullFlowHeading = async () => {
+    const heading = page.getByRole('heading', { name: flowName, exact: true });
+    await expect(heading).toHaveText(flowName);
+    await expect(heading).toHaveAttribute('title', flowName);
+    const bar = await page.locator('.editor-toolbar').boundingBox();
+    const editor = await page.locator('.monaco-host').boundingBox();
+    if (!bar || !editor) throw Error('Missing editor toolbar');
+    expect(bar.x).toBeCloseTo(editor.x, 0);
+    expect(bar.width).toBeCloseTo(editor.width, 0);
+    const buttons = await page.locator('.editor-toolbar button').all();
+    if (bar.width > 540) {
+      for (const item of [heading, ...buttons]) {
+        if (!(await item.isVisible())) continue;
+        const rect = await item.boundingBox();
+        if (!rect) throw Error('Missing toolbar item');
+        expect(rect.y + rect.height / 2).toBeCloseTo(bar.y + bar.height / 2, 0);
+        expect(rect.x + rect.width).toBeLessThanOrEqual(bar.x + bar.width + 1);
+      }
+    } else {
+      const headingRect = await heading.boundingBox();
+      if (!headingRect) throw Error('Missing editor heading');
+      expect(headingRect.width).toBeGreaterThanOrEqual(180);
+      expect(headingRect.x + headingRect.width).toBeLessThanOrEqual(bar.x + bar.width + 1);
+      const buttonTops: number[] = [];
+      for (const button of buttons) {
+        if (!(await button.isVisible())) continue;
+        const rect = await button.boundingBox();
+        if (!rect) throw Error('Missing toolbar button');
+        buttonTops.push(Math.round(rect.y + rect.height / 2));
+        expect(rect.x + rect.width).toBeLessThanOrEqual(bar.x + bar.width + 1);
+      }
+      expect(new Set(buttonTops).size).toBe(1);
+    }
+    await expect(page.locator('.app-header')).not.toContainText(flowName);
+  };
+  await assertFullFlowHeading();
+  await page.screenshot({ path: 'test-results/editor-shell-ja-desktop.png', fullPage: true });
+  let documentReads = 0;
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname === '/api/document') documentReads += 1;
+  });
+  const changed = JSON.stringify(
+    {
+      ...initial,
+      contentVersion: '2',
+      ownerNote: '保持する編集内容 contentVersion contentVersion',
+    },
+    null,
+    2,
+  );
+  await edit(page, changed);
+  const search = page.getByRole('searchbox', { name: 'JSON内を検索' });
+  await search.fill('contentVersion');
+  await expect(search).toBeFocused();
+  await expect(page.locator('.find-widget.visible')).toBeVisible();
+  const matchCount = page.locator('.find-widget .matchesCount');
+  await expect(matchCount).toContainText('3');
+  const beforeEnter = await matchCount.textContent();
+  expect(
+    await search.evaluate((element) =>
+      element.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'Enter',
+          isComposing: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      ),
+    ),
+  ).toBe(true);
+  await expect(matchCount).toHaveText(beforeEnter as string);
+  await search.press('Enter');
+  await expect(matchCount).not.toHaveText(beforeEnter as string);
+  await expect(search).toBeFocused();
+  expect(await exported(page)).toBe(changed);
+  await selectLocale(page, 'th');
+  await expect(page.getByRole('searchbox', { name: 'ค้นหาใน JSON' })).toHaveValue('contentVersion');
+  expect(await exported(page)).toBe(changed);
+  await selectLocale(page, 'ja');
+  await search.press('Escape');
+  await expect(search).toHaveValue('');
+  await expect(search).toBeFocused();
+  await page.keyboard.type('ownerNote');
+  await expect(search).toHaveValue('ownerNote');
+  expect(await exported(page)).toBe(changed);
+  await page.getByRole('button', { name: 'フロー一覧へ戻る' }).click();
+  const leaveDialog = page.getByRole('dialog', { name: '編集画面を離れますか？', exact: true });
+  await expect(leaveDialog).toBeVisible();
+  await leaveDialog.press('Escape');
+  await expect(leaveDialog).not.toBeVisible();
+  expect(await exported(page)).toBe(changed);
+  expect(documentReads).toBe(0);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await selectLocale(page, 'th');
+  await assertFullFlowHeading();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  await page.screenshot({ path: 'test-results/editor-shell-th-narrow.png', fullPage: true });
+});
+
+test('header find entered during definition loading is applied by the arriving Monaco owner', async ({
+  page,
+}) => {
+  let release: (() => void) | undefined;
+  const ready = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const opened = fixture(page, 'writable', false, text, { beforeDocument: () => ready });
+  const search = page.getByRole('searchbox', { name: 'JSON内を検索' });
+  await expect(search).toBeEnabled();
+  await search.fill('Before');
+  release?.();
+  await opened;
+  await expect(search).toHaveValue('Before');
+  await expect(page.locator('.find-widget.visible')).toBeVisible();
+  await expect(page.locator('.find-widget .matchesCount')).toContainText('1');
+  expect(await exported(page)).toBe(text);
+});
+
+test('large diagram fits the canvas, searches beyond a collapsed group and remembers the inspector', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const actions = Object.fromEntries(
+    Array.from({ length: 110 }, (_, i) => [
+      `Item_${i}`,
+      {
+        type: 'Compose',
+        inputs: i,
+        runAfter: i
+          ? {
+              [`Item_${i - 1}`]:
+                i === 1 ? ['Failed', 'TimedOut'] : i === 2 ? ['Skipped'] : ['Succeeded'],
+            }
+          : {},
+      },
+    ]),
+  );
+  const text = JSON.stringify(
+    {
+      ...initial,
+      triggers: { Start: { type: 'Request' } },
+      actions: { Batch: { type: 'Scope', actions } },
+    },
+    null,
+    2,
+  );
+  const f = await fixture(page, 'writable', false, text);
+  const open = async () => {
+    await page.getByRole('button', { name: 'フロー図', exact: true }).click();
+    await expect(page.getByRole('button', { name: '全体を表示' })).toBeEnabled();
+  };
+  await open();
+  const dialog = page.getByRole('dialog');
+  const picker = dialog.getByRole('combobox');
+  const fit = async () => {
+    const [scene] = await observeGraphs(page);
+    const bounds = await page.locator('.graph-canvas:visible').boundingBox();
+    if (!scene || !bounds) throw Error('Missing flow geometry');
+    return scene.nodes.filter(
+      ({ box }) =>
+        box.y1 * scene.zoom + scene.pan.y >= 0 &&
+        box.y2 * scene.zoom + scene.pan.y <= bounds.height &&
+        box.x1 * scene.zoom + scene.pan.x >= 0 &&
+        box.x2 * scene.zoom + scene.pan.x <= bounds.width,
+    ).length;
+  };
+  await expect.poll(fit).toBe(112);
+  const [full] = await observeGraphs(page);
+  expect(full?.edges).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ pattern: 'dashed', label: '× ◷' }),
+      expect.objectContaining({ pattern: 'dotted', label: '⇥' }),
+      expect.objectContaining({ pattern: 'solid', label: '' }),
+    ]),
+  );
+  expect(
+    full?.edges.filter((edge) => edge.pattern === 'solid' && edge.label.includes('✓')),
+  ).toHaveLength(0);
+  await picker.click();
+  await picker.fill('Batch');
+  await page.getByRole('option').filter({ hasText: 'Batch' }).click();
+  await page.getByRole('button', { name: '選択した範囲を折りたたむ' }).click();
+  await expect.poll(fit).toBeLessThan(3);
+  await picker.click();
+  await picker.fill('Item_109');
+  await page.getByRole('option').filter({ hasText: 'Item_109' }).click();
+  await expect(page.locator('.graph-inspector')).toContainText('Item_108');
+  await expect
+    .poll(async () => {
+      const [scene] = await observeGraphs(page);
+      const target = scene?.nodes.find((node) => node.id.endsWith('/Item_109'));
+      const bounds = await page.locator('.graph-canvas:visible').boundingBox();
+      if (!scene || !target || !bounds) return false;
+      const y = target.center.y * scene.zoom + scene.pan.y;
+      return scene.zoom >= 0.8 && y > 0 && y < bounds.height;
+    })
+    .toBe(true);
+  await page.getByRole('button', { name: '詳細を下に表示' }).click();
+  await page.getByRole('button', { name: '全体を表示' }).click();
+  await expect.poll(fit).toBe(112);
+  await dialog.press('Escape');
+  await page.reload();
+  await open();
+  await expect(page.getByRole('button', { name: '詳細を下に表示' })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+  await expect(page.locator('.graph-inspector')).toHaveCount(0);
+  expect(f.writes).toEqual([]);
+  expect(f.external).toEqual([]);
+});
+
+test('fitting a parallel flow keeps the bottom-right actions clear of the viewport controls', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  const actions = Object.fromEntries(
+    ['Finance', 'Legal', 'Sales', 'Support'].flatMap((team) => [
+      [`Read${team}`, { type: 'Compose' }],
+      [`Check${team}`, { type: 'Compose', runAfter: { [`Read${team}`]: ['Succeeded'] } }],
+      [`Notify${team}`, { type: 'Compose', runAfter: { [`Check${team}`]: ['Succeeded'] } }],
+    ]),
+  );
+  await fixture(
+    page,
+    'writable',
+    false,
+    JSON.stringify({
+      ...initial,
+      triggers: { Start: { type: 'Request' } },
+      actions,
+    }),
+  );
+  await page.getByRole('button', { name: 'フロー図', exact: true }).click();
+  const fit = page.getByRole('button', { name: '全体を表示', exact: true });
+  await expect(fit).toBeEnabled();
+  const check = async () => {
+    const scene = (await observeGraphs(page))[0];
+    const canvas = await page.locator('.graph-canvas:visible').boundingBox();
+    const tools = await page.locator('.graph-viewport-controls').boundingBox();
+    if (!scene || !canvas || !tools) throw Error('Expected the graph and its controls');
+    expect(scene.nodes).toHaveLength(13);
+    for (const { id, box } of scene.nodes) {
+      const right = canvas.x + box.x2 * scene.zoom + scene.pan.x;
+      const bottom = canvas.y + box.y2 * scene.zoom + scene.pan.y;
+      expect(right <= tools.x || bottom <= tools.y, `Controls cover ${id}`).toBe(true);
+    }
+  };
+  await check();
+  await page.getByRole('button', { name: '拡大', exact: true }).click();
+  await fit.click();
+  await check();
+});
+
+test('500 nested edits expose references and AI reasoning before a single undoable change', async ({
+  page,
+}) => {
+  function sequence(insert: boolean) {
+    const entries = Array.from({ length: 249 }, (_, i) => `Compose_Item${i}`);
+    if (insert) entries.unshift('Compose_Source', 'Compose_Input');
+    const names = entries.map((name, i) => `${String(i + 2).padStart(3, '0')}_${name}`);
+    return Object.fromEntries(
+      names.map((name, i) => {
+        const previous = names[i - 1];
+        return [
+          name,
+          {
+            type: 'Compose',
+            inputs: previous ? `@outputs('${previous}')` : 'start',
+            runAfter: previous ? { [previous]: ['Succeeded'] } : {},
+          },
+        ];
+      }),
+    );
+  }
+  const previous = sequence(false);
+  const next = sequence(true);
+  const original = {
+    ...initial,
+    actions: { '001_Scope_Review': { type: 'Scope', actions: previous } },
+  };
+  const originalText = JSON.stringify(original, null, 2);
+  const f = await fixture(page, 'writable', false, originalText);
+  const prefix = '/actions/001_Scope_Review/actions/';
+  const reply = JSON.stringify({
+    baseSha256: createHash('sha256').update(JSON.stringify(original)).digest('hex'),
+    summary: '処理を2件追加し、番号を更新',
+    messageMarkdown: [
+      '- **249件** のアクションを再採番',
+      '- `runAfter` と式を更新',
+      '<img src="https://example.org/not-requested">',
+      '[unsafe](javascript:alert(0))',
+    ].join('\n'),
+    patch: [
+      ...Object.entries(next).map(([key, value]) => ({ op: 'add', path: prefix + key, value })),
+      ...Object.keys(previous).map((key) => ({ op: 'remove', path: prefix + key })),
+    ],
+  });
+  await page.evaluate((value) => {
+    window.testEditor.prompt = value;
+  }, reply);
+  await page.getByRole('button', { name: '回答を貼り付けて確認', exact: true }).click();
+  const review = page.getByRole('dialog', { name: '変更を確認' });
+  await review.getByText('AIの説明', { exact: true }).click();
+  await expect(review.getByText('処理を2件追加し、番号を更新')).toBeVisible();
+  await expect(review.locator('li strong').filter({ hasText: '249件' })).toBeVisible();
+  await expect(review.locator('li code').filter({ hasText: 'runAfter' })).toBeVisible();
+  await expect(review.locator('img,a')).toHaveCount(0);
+  await review.getByText('AIの説明', { exact: true }).click();
+  await review.getByRole('searchbox').fill('250_Compose_Item246');
+  await expect(review.getByText('2 / 500')).toBeVisible();
+  await review.getByText('251_Compose_Item247', { exact: true }).click();
+  await expect(review.getByText(/@outputs\('250_Compose_Item246'\)/)).toBeVisible();
+  await expect(review.getByRole('button', { name: '500件すべて適用' })).toBeInViewport();
+  await review.screenshot({ path: 'test-results/editor-large-review-ja.png' });
+  await review.getByRole('button', { name: '500件すべて適用' }).click();
+  await expect(review).toBeHidden();
+  expect(JSON.parse(await exported(page)).actions['001_Scope_Review'].actions).toEqual(next);
+  await page.getByRole('button', { name: '元に戻す', exact: true }).click();
+  expect(await exported(page)).toBe(originalText);
+  expect(f.writes).toEqual([]);
+  expect(f.external).toEqual([]);
+});
+async function acceptAnswer(page: Page, response: string) {
+  await page.evaluate((value) => {
+    window.testEditor.prompt = value;
+  }, response);
+  await page.getByRole('button', { name: '回答を貼り付けて確認', exact: true }).click();
+  await page
+    .getByRole('dialog', { name: '変更を確認' })
+    .getByRole('button', { name: 'エディターに適用' })
+    .click();
+  await expect(page.getByRole('navigation', { name: '適用した変更' })).toBeVisible();
+}
+
+function correction(base: string, path: string, value: string) {
+  return JSON.stringify({
+    baseSha256: createHash('sha256')
+      .update(JSON.stringify(JSON.parse(base)))
+      .digest('hex'),
+    summary: 'Update value',
+    patch: [{ op: 'replace', path, value }],
+  });
+}
+
+test('upload compares the original connections with the final edits, including two AI rounds', async ({
+  page,
+}) => {
+  const source = {
+    ...initial,
+    parameters: {
+      $connections: {
+        defaultValue: { primary: { id: 'old-connection' }, retired: { id: 'archive' } },
+      },
+    },
+  };
+  const f = await fixture(page, 'writable', false, JSON.stringify(source, null, 2));
+  const manual = JSON.stringify(
+    {
+      ...source,
+      parameters: {
+        $connections: {
+          defaultValue: { primary: { id: 'intermediate' }, new: { id: 'new-mailbox' } },
+        },
+      },
+    },
+    null,
+    2,
+  );
+  await edit(page, manual);
+  const path = '/parameters/$connections/defaultValue/primary/id';
+  await acceptAnswer(page, correction(manual, path, 'new-connection'));
+  await page.getByRole('button', { name: '追加で依頼' }).click();
+  await acceptAnswer(page, correction(await exported(page), '/actions/Before/inputs', 'updated'));
+  const upload = page.getByRole('button', { name: '変更をアップロード' });
+  await upload.click();
+  const dialog = page.getByRole('dialog', { name: 'Approval' });
+  for (const value of ['old-connection', 'new-connection', 'archive', 'new-mailbox'])
+    await expect(dialog).toContainText(value);
+  await expect(dialog).not.toContainText(/intermediate|updated/);
+  await page.screenshot({ animations: 'disabled', path: 'test-results/e-save-connections-ja.png' });
+  await dialog.getByRole('button', { name: 'キャンセル' }).click();
+  expect(f.writes).toHaveLength(0);
+  const reverted = JSON.stringify({ ...source, contentVersion: '2' }, null, 2);
+  await edit(page, reverted);
+  await upload.click();
+  await expect(dialog.locator('.patch-review-list')).toHaveCount(0);
+  await page.screenshot({ animations: 'disabled', path: 'test-results/e-save-simple-ja.png' });
+  await dialog.getByRole('button', { name: 'アップロード', exact: true }).click();
+  await expect(page.getByText('保存済み · 送信した内容と一致')).toBeVisible();
+  await page.screenshot({ animations: 'disabled', path: 'test-results/e-save-verified-ja.png' });
+  expect(f.writes).toEqual([reverted]);
+});
+
+test('definition rejection keeps the submitted AI context separate from a later draft and Designer instructions', async ({
+  page,
+}) => {
+  const f = await fixture(page, 'writable', false, text, {
+    rejection: { kind: 'definition', code: 'InvalidTemplate', action: 'After' },
+  });
+  const request = page.getByRole('textbox', { name: '変更したい内容を入力', exact: true });
+  await request.fill('承認アクションの名前を変更');
+  await page.getByRole('button', { name: 'コピーしてチャットを開く' }).click();
+  await acceptAnswer(page, answer);
+  await expectProgress(page, 4, [1, 2, 3]);
+  await page.getByRole('button', { name: '追加で依頼' }).click();
+  await request.fill('次の依頼は別件');
+  await uploadEdits(page);
+  const fix = page.getByRole('button', { name: '修正依頼をコピー', exact: true });
+  const designer = page.getByRole('button', { name: 'Designer での手順を依頼' });
+  await expect(fix).toBeEnabled();
+  await expect(step(page, 5)).toHaveAttribute('aria-current', 'step');
+  await expect(page.locator('.editor-toolbar .editor-portal-link')).toHaveAttribute(
+    'href',
+    `https://make.powerautomate.com/environments/${tenant}/solutions/~preferred/flows/${id}/details`,
+  );
+  await expect(
+    page.getByRole('link', { name: 'Power Automate で開く', exact: true }),
+  ).toHaveAttribute(
+    'href',
+    `https://make.powerautomate.com/environments/${tenant}/solutions/~preferred/flows/${id}/details`,
+  );
+  await page.screenshot({ animations: 'disabled', path: 'test-results/e-save-rejected-ja.png' });
+  await page
+    .locator('.editor-workflow')
+    .screenshot({ animations: 'disabled', path: 'test-results/e-save-panel-ja.png' });
+  await designer.click();
+  await expect(page.getByText('手順の依頼をコピーしました')).toBeVisible();
+  await expect(step(page, 3)).toBeVisible();
+  await expect(page.getByRole('button', { name: '回答を貼り付けて確認' })).toHaveCount(0);
+  const instructions = await page.evaluate(() => window.testEditor.prompt);
+  expect(instructions).toContain('CURRENT_EDITED_DEFINITION_JSON');
+  expect(instructions).not.toMatch(/BASE_SHA256|次の依頼は別件/);
+  await page.screenshot({ animations: 'disabled', path: 'test-results/e-save-designer-ja.png' });
+  await fix.click();
+  await expect(page.getByRole('button', { name: '回答を貼り付けて確認' })).toBeEnabled();
+  const repair = await page.evaluate(() => window.testEditor.prompt);
+  const [submitted] = f.writes;
+  if (!submitted) throw new Error('Missing submitted definition');
+  for (const value of [
+    'InvalidTemplate',
+    'conditional Dataverse',
+    '承認アクションの名前を変更',
+    answer,
+    JSON.stringify(JSON.parse(submitted)),
+  ])
+    expect(repair).toContain(value);
+  expect(repair).not.toContain('次の依頼は別件');
+  await page.screenshot({ animations: 'disabled', path: 'test-results/e-save-fix-ja.png' });
+  await page.getByRole('button', { name: '依頼を編集' }).click();
+  await expect(request).toHaveValue('次の依頼は別件');
+  await fix.click();
+  await acceptAnswer(page, correction(submitted, '/actions/After/inputs', 'fixed'));
+  await expect(page.getByText('InvalidTemplate')).toHaveCount(0);
+  await expect(step(page, 5)).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '変更をアップロード' })).toBeEnabled();
+  expect(JSON.parse(await exported(page)).actions.After.inputs).toBe('fixed');
+  await page.getByRole('button', { name: '追加で依頼' }).click();
+  await expect(request).toHaveValue('次の依頼は別件');
+  expect(f.writes).toHaveLength(1);
+  expect(await page.evaluate(() => window.testEditor.opened.length)).toBe(1);
+  expect(f.external).toEqual([]);
+});
+
+test('manual upload rejection excludes earlier AI work and dismissal clears recovery', async ({
+  page,
+}) => {
+  const f = await fixture(page, 'writable', false, text, {
+    provider: 'flowrp',
+    rejection: { kind: 'definition', code: 'InvalidTemplate', action: 'Before' },
+  });
+  await page.getByRole('textbox', { name: '変更したい内容を入力' }).fill('Earlier AI request');
+  await acceptAnswer(page, answer);
+  const manual = text.replace('original', 'manually updated');
+  await edit(page, manual);
+  await expect(page.getByRole('navigation', { name: '適用した変更' })).toHaveCount(0);
+  await uploadEdits(page);
+  await expect(step(page, 5).getByRole('heading')).toHaveText(/アップロード内容を修正/);
+  await step(page, 5).getByRole('button', { name: '修正依頼をコピー', exact: true }).click();
+  await expect(page.getByRole('button', { name: '回答を貼り付けて確認' })).toBeEnabled();
+  const prompt = await page.evaluate(() => window.testEditor.prompt);
+  expect(prompt).toContain('Flow RP upload without conditional write support');
+  expect(f.writes).toEqual([manual]);
+  expect(prompt).toContain('manually updated');
+  expect(prompt).not.toMatch(/Earlier AI request|PREVIOUS_RESPONSE|Rename consistently/);
+  await expect(page.locator('.editor-toolbar .editor-portal-link')).toHaveAttribute(
+    'href',
+    `https://make.powerautomate.com/environments/${tenant}/flows/${id}/details`,
+  );
+  await expect(
+    page.getByRole('link', { name: 'Power Automate で開く', exact: true }),
+  ).toHaveAttribute(
+    'href',
+    `https://make.powerautomate.com/environments/${tenant}/flows/${id}/details`,
+  );
+  await page.screenshot({ animations: 'disabled', path: 'test-results/e-save-manual-ja.png' });
+  await page.getByRole('button', { name: 'エラー表示を閉じる' }).click();
+  await expect(step(page, 5)).toHaveCount(0);
+  await page.getByRole('textbox', { name: '変更したい内容を入力' }).fill('Unrelated task');
+  await page.getByRole('button', { name: 'コピーしてチャットを開く' }).click();
+  await expect.poll(() => page.evaluate(() => window.testEditor.opened.length)).toBe(1);
+  expect(await page.evaluate(() => window.testEditor.prompt)).not.toContain('InvalidTemplate');
+  expect(f.external).toEqual([]);
+});
+
+test('permission rejection does not suggest a definition repair', async ({ page }) => {
+  const f = await fixture(page, 'writable', false, text, { rejection: { kind: 'permission' } });
+  const manual = text.replace('original', 'manual');
+  await edit(page, manual);
+  await uploadEdits(page);
+  await expect(page.getByText('このフローを更新する権限がありません。')).toBeVisible();
+  await expect(
+    page.getByRole('button', { name: /修正依頼|Designer|変更をアップロード/ }),
+  ).toHaveCount(0);
+  await page.screenshot({ animations: 'disabled', path: 'test-results/e-save-permission-ja.png' });
+  expect(await exported(page)).toBe(manual);
+  await edit(page, text);
+  await expect(page.getByText('このフローを更新する権限がありません。')).toHaveCount(0);
+  expect(f.writes).toEqual([manual]);
+});
+
+test('pending upload recovery keeps the rejected version and restores the other draft on manual edits', async ({
+  page,
+}) => {
+  const pendingText = text.replace('original', 'pending change');
+  const f = await fixture(page, 'writable', false, text, {
+    pendingText,
+    rejection: { kind: 'definition', code: 'InvalidTemplate', action: 'Before' },
+  });
+  const request = page.getByRole('textbox', { name: '変更したい内容を入力', exact: true });
+  await request.fill('続きから作業');
+  await page.getByRole('button', { name: 'アップロード結果を確認' }).click();
+  await page.getByRole('button', { name: '修正依頼をコピー', exact: true }).click();
+  await expect(page.getByText('修正依頼をコピーしました')).toBeVisible();
+  const prompt = await page.evaluate(() => window.testEditor.prompt);
+  expect(prompt).toContain('pending change');
+  expect(prompt).not.toContain('続きから作業');
+  await edit(page, text);
+  await expect(request).toHaveValue('続きから作業');
+  await expect(page.getByText('InvalidTemplate')).toHaveCount(0);
+  expect(f.writes).toEqual([]);
+});
+
+test('session expiry keeps export and reload instead of resubmitting the draft', async ({
+  page,
+}) => {
+  const f = await fixture(page, 'writable', false, text, { uploadIssue: 'expired' });
+  const manual = text.replace('original', 'manual');
+  await edit(page, manual);
+  await uploadEdits(page);
+  await expect(step(page, 4).getByRole('status')).toContainText('編集セッション');
+  await expect(step(page, 5).getByRole('heading')).toHaveText(/編集を再開/);
+  await expect(
+    step(page, 5).getByRole('button', { name: '再読み込み', exact: true }),
+  ).toBeEnabled();
+  await expect(
+    page.getByRole('button', { name: /修正依頼|Designer|変更をアップロード/ }),
+  ).toHaveCount(0);
+  await page.screenshot({ animations: 'disabled', path: 'test-results/e-save-expired-ja.png' });
+  expect(await exported(page)).toBe(manual);
+  await page.getByRole('button', { name: 'JSONをプレビュー', exact: true }).click();
+  const preview = page.getByRole('dialog', { name: 'JSONをプレビュー' });
+  await expect(preview.getByRole('textbox', { name: '編集後の定義' })).toHaveValue(manual);
+  await page.keyboard.press('Escape');
+  await expect(preview).toBeHidden();
+  expect(f.writes).toHaveLength(1);
+});
+
+test('an auth rejection while the result is unknown keeps reconciliation available and blocks a retry', async ({
+  page,
+}) => {
+  const f = await fixture(page, 'writable', true, text, { rejection: { kind: 'auth' } });
+  const manual = text.replace('original', 'manual');
+  await edit(page, manual);
+  await uploadEdits(page);
+  await expect(page.locator('.editor-upload')).toContainText('会社アカウントでサインイン');
+  await expect(page.getByRole('button', { name: 'アップロード結果を確認' })).toBeEnabled();
+  await expect(
+    page.getByRole('button', { name: /エラー表示を閉じる|修正依頼|Designer|変更をアップロード/ }),
+  ).toHaveCount(0);
+  await page.screenshot({ animations: 'disabled', path: 'test-results/e-save-auth-ja.png' });
+  expect(await exported(page)).toBe(manual);
+  expect(f.writes).toHaveLength(1);
+});
+
+test('shared Flow RP portal links target /flows/shared/<id>/details and toolbar popovers preview on hover', async ({
+  page,
+}) => {
+  const triggerText = JSON.stringify(
+    {
+      ...initial,
+      triggers: { manual: { type: 'Request', kind: 'PowerAppV2' } },
+    },
+    null,
+    2,
+  );
+  await fixture(page, 'local', false, triggerText, { provider: 'flowrp', shared: true });
+  await expect(page.locator('.editor-toolbar .editor-portal-link')).toHaveAttribute(
+    'href',
+    `https://make.powerautomate.com/environments/${tenant}/flows/shared/${id}/details`,
+  );
+  await expect(page.locator('.editor-upload .upload-portal')).toHaveAttribute(
+    'href',
+    `https://make.powerautomate.com/environments/${tenant}/flows/shared/${id}/details`,
+  );
+
+  const checksButton = page.getByRole('button', { name: 'ローカル検査（0）', exact: true });
+  await checksButton.hover();
+  await expect(page.getByText('ローカル検査で見つかった問題はありません。')).toBeVisible();
+  await expect(checksButton).not.toBeFocused();
+  await checksButton.click();
+  await page.keyboard.press('Escape');
+  await expect(checksButton).toBeFocused();
+
+  const triggerButton = page.getByRole('button', { name: 'Power Apps', exact: true });
+  await triggerButton.hover();
+  await expect(page.getByRole('heading', { name: 'トリガー（1）' })).toBeVisible();
+});
+
+test('sign-out cancellation preserves the menu, clean exit skips confirm, and dirty tabs warn', async ({
+  page,
+  context,
+}) => {
+  const other = await context.newPage();
+  await fixture(page);
+  await fixture(other);
+  const changed = JSON.stringify({ ...initial, contentVersion: '2' }, null, 2);
+  await edit(other, changed);
+  await other.getByRole('button', { name: /^アカウント：/ }).click();
+  const signOut = other.getByRole('button', { name: 'サインアウト' });
+  await signOut.press('Enter');
+  const signOutDialog = other.locator('dialog.leave-dialog[open]');
+  await expect(signOutDialog).toBeVisible();
+  await signOutDialog.getByRole('button', { name: '編集を続ける', exact: true }).click();
+  await expect(signOutDialog).toBeHidden();
+  await expect(signOut).toBeFocused();
+  await other.keyboard.press('Escape');
+  const exits: string[] = [];
+  await page.route('**/api/exit', async (route) => {
+    exits.push(route.request().headers()['x-flowslate-instance'] ?? '');
+    expect(route.request().postDataJSON()).toEqual({ confirm: true });
+    await route.fulfill({ json: { ok: true }, headers: { 'X-FlowSlate-Instance': 'local-1' } });
+  });
+  const avatar = page.getByRole('button', { name: /^アカウント：/ });
+  await avatar.click();
+  const exit = page.getByRole('button', { name: 'FlowSlate を終了' });
+  // Clean current tab skips local confirm, but still blocks while another tab has unsaved edits.
+  await exit.click();
+  await expect(page.getByText(/別のタブで編集中/)).toBeVisible();
+  await expect(page.getByRole('button', { name: '終了', exact: true })).toHaveCount(0);
+  await page.getByRole('button', { name: '閉じる', exact: true }).click();
+  await page.keyboard.press('Escape');
+  expect(exits).toEqual([]);
+  expect(await exported(other)).toBe(changed);
+
+  // Dirty current tab shows the local discard warning and supports Escape back to Exit.
+  await edit(page, changed);
+  await avatar.click();
+  await exit.click();
+  await expect(page.getByText('未保存の変更は失われます。')).toBeVisible();
+  const cancel = page.getByRole('button', { name: 'キャンセル', exact: true });
+  await expect(cancel).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(exit).toBeFocused();
+  await page.keyboard.press('Escape');
+
+  await edit(page, text);
+  await edit(other, text);
+  await expect(other.getByRole('button', { name: '変更をアップロード' })).toBeDisabled();
+  await avatar.click();
+  await exit.click();
+  for (const tab of [page, other]) {
+    await expect(tab.getByRole('heading', { name: 'FlowSlate を終了しました' })).toBeVisible();
+    await expect(
+      tab.getByText('このタブは閉じて構いません。FlowSlate を再起動すると自動で復帰します。'),
+    ).toBeVisible();
+    await expect.poll(() => tab.evaluate(() => window.testEditor.closed)).toBeGreaterThanOrEqual(1);
+  }
+  expect(exits).toEqual(['local-1']);
+  await page.route('**/api/health', (route) =>
+    route.fulfill({
+      json: { application: 'FlowSlate', status: 'ready' },
+      headers: { 'X-FlowSlate-Instance': 'local-2' },
+    }),
+  );
+  await expect(avatar).toBeVisible({ timeout: 8000 });
+});
+
+test('a restarted server cannot accept the old edit and Modified remains exportable', async ({
+  page,
+}) => {
+  const f = await fixture(page);
+  const changed = JSON.stringify({ ...initial, contentVersion: '2' }, null, 2);
+  await edit(page, changed);
+  let attempts = 0;
+  await page.route('**/api/document/upload', async (route) => {
+    attempts++;
+    expect(route.request().headers()['x-flowslate-instance']).toBe('local-1');
+    await route.fulfill({
+      status: 409,
+      headers: { 'X-FlowSlate-Instance': 'local-2' },
+      json: { error: 'SESSION_CHANGED' },
+    });
+  });
+  await uploadEdits(page);
+  await expect(page.getByText(/FlowSlate が再起動しました/)).toBeVisible();
+  await expect(page.getByText(/再読み込みの前にJSON/)).toBeVisible();
+  await expect(page.getByRole('button', { name: '再読み込み', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '変更をアップロード' })).toHaveCount(0);
+  expect(await exported(page)).toBe(changed);
+  expect(attempts).toBe(1);
+  expect(f.writes).toEqual([]);
+});

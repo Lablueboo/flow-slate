@@ -1,0 +1,22 @@
+{
+  "@fluentui/react-icons@2.0.343": {
+    "file": "fluentui-system-icons.txt",
+    "source": "https://github.com/microsoft/fluentui-system-icons/blob/main/LICENSE",
+    "blob": "bc9c36b28f467f7006c4e5f1be4ca0a1a0b895f3"
+  },
+  "embla-carousel@8.6.0": {
+    "file": "embla-carousel.txt",
+    "source": "https://github.com/davidjerleke/embla-carousel/blob/v8.6.0/LICENSE",
+    "blob": "2376624f527f4f1e53887552e42b004ab4056898"
+  },
+  "embla-carousel-autoplay@8.6.0": {
+    "file": "embla-carousel.txt",
+    "source": "https://github.com/davidjerleke/embla-carousel/blob/v8.6.0/LICENSE",
+    "blob": "2376624f527f4f1e53887552e42b004ab4056898"
+  },
+  "embla-carousel-fade@8.6.0": {
+    "file": "embla-carousel.txt",
+    "source": "https://github.com/davidjerleke/embla-carousel/blob/v8.6.0/LICENSE",
+    "blob": "2376624f527f4f1e53887552e42b004ab4056898"
+  }
+}

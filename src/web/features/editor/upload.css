@@ -1,0 +1,112 @@
+.editor-upload {
+  display: grid;
+  position: relative;
+  grid-template-columns: minmax(0, 1fr);
+}
+.editor-upload .actions {
+  flex-wrap: wrap;
+}
+.editor-upload-result,
+.upload-portal {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+.editor-upload-result {
+  font-weight: 600;
+  min-height: 28px;
+  color: var(--upload-ink, inherit);
+}
+.editor-upload-result:empty {
+  position: absolute;
+}
+.editor-upload-result svg,
+.upload-portal svg {
+  flex: none;
+}
+.editor-upload[data-tone="success"] {
+  --upload-ink: var(--success);
+}
+.editor-upload[data-tone="pending"] {
+  --upload-ink: var(--warning);
+  --upload-surface: #fff8e8;
+}
+.editor-upload[data-tone="compare"] {
+  --upload-ink: var(--accent-strong);
+  --upload-surface: var(--surface-hover);
+}
+.editor-upload[data-tone="neutral"] {
+  --upload-ink: var(--ink-3);
+  --upload-surface: var(--surface-muted);
+}
+.editor-upload[data-tone="error"] {
+  --upload-ink: var(--danger);
+  --upload-surface: #fdf6f6;
+}
+.editor-upload:has([data-step="5"]) .workflow-step {
+  gap: 8px;
+  padding-block: 10px;
+}
+.editor-upload .workflow-step[data-step="5"] {
+  background: var(--upload-surface);
+}
+.editor-upload .step-heading h2:has(button),
+.editor-upload .step-heading h2 button {
+  flex: 1;
+}
+.editor-upload .workflow-step[data-step="5"] h2 {
+  color: var(--upload-ink);
+}
+.editor-upload .workflow-step[data-step="5"] .step-number {
+  background: var(--upload-ink);
+  color: white;
+}
+.editor-upload[data-tone="error"] [role="alert"] {
+  color: var(--upload-ink);
+}
+.upload-reason {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  overflow-wrap: anywhere;
+  margin-bottom: 4px;
+}
+.upload-reason code {
+  font-size: 13px;
+  color: #435468;
+}
+.upload-portal {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  width: fit-content;
+  padding: 6px 10px;
+  border-radius: var(--radius-control);
+  color: var(--link);
+  text-decoration: none;
+  transition: background-color var(--motion-fast) var(--ease-standard);
+}
+.upload-portal:hover {
+  background: var(--surface-hover);
+  text-decoration: underline;
+}
+.upload-portal svg {
+  width: 16px;
+  height: 16px;
+}
+@media (max-width: 860px), (pointer: coarse) {
+  .upload-portal {
+    min-height: 44px;
+  }
+}
+.upload-copied {
+  color: #107c10;
+}
+.editor-upload .upload-alternative {
+  justify-content: flex-start;
+}
+.editor-upload p {
+  margin: 0;
+}

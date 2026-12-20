@@ -1,0 +1,167 @@
+.graph-dialog:has(.graph-workbench[hidden]) {
+  width: min(540px, calc(100% - 32px));
+  height: fit-content;
+  padding: 16px 52px 16px 20px;
+}
+
+.graph-content:has(.graph-workbench[hidden]) .graph-toolbar,
+.graph-workbench[hidden] {
+  display: none;
+}
+
+.graph-issue {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin-bottom: 10px;
+  color: #8a4600;
+}
+
+.graph-content:has(.graph-workbench[hidden]) .graph-issue {
+  margin: 0;
+}
+
+.graph-issue button {
+  min-width: 0;
+  padding: 4px 0;
+  border: 0;
+  background: transparent;
+  color: #005a9e;
+  text-decoration: underline;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.graph-canvases {
+  position: relative;
+}
+
+.graph-viewport-controls {
+  position: absolute;
+  inset-inline-end: 12px;
+  bottom: 12px;
+  z-index: 2;
+  display: grid;
+  gap: 2px;
+  min-inline-size: 0;
+  margin: 0;
+  padding: 3px;
+  border: 1px solid #c5cdd4;
+  border-radius: 4px;
+  background: white;
+  box-shadow: 0 2px 6px rgb(20 35 50 / 10%);
+}
+
+.graph-viewport-controls button {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  color: #344656;
+  background: transparent;
+  cursor: pointer;
+}
+
+.graph-actions button {
+  cursor: pointer;
+  color: #30485a;
+  background: transparent;
+  height: 32px;
+  min-width: 32px;
+  padding-inline: 6px;
+  border: 0;
+  font: inherit;
+  font-size: 13px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border-radius: 3px;
+}
+.graph-actions button:where(:enabled:hover),
+.graph-viewport-controls button:where(:hover:enabled) {
+  background: #edf1f4;
+}
+
+.graph-viewport-controls button:focus-visible {
+  outline: 2px solid #005a9e;
+  outline-offset: -2px;
+}
+
+.graph-viewport-controls button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.graph-picker {
+  display: flex;
+  align-items: center;
+  position: relative;
+  flex: 1;
+  max-width: 520px;
+  min-width: 160px;
+}
+.graph-picker > svg {
+  position: absolute;
+  z-index: 1;
+  left: 8px;
+  color: #536878;
+  pointer-events: none;
+}
+.graph-picker .fui-Combobox {
+  min-width: 0;
+  width: 100%;
+  padding-left: 34px;
+}
+.graph-picker .fui-Combobox__input {
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.graph-picker .fui-Option {
+  overflow-wrap: anywhere;
+  padding-block: 7px;
+}
+.graph-picker .fui-Option small {
+  color: #475969;
+  margin-left: auto;
+  font-size: 12px;
+}
+.graph-location {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.graph-dock,
+.graph-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+.graph-dock {
+  margin-inline-start: auto;
+  gap: 8px;
+}
+.graph-positions {
+  padding-inline: 6px;
+  border-inline-end: 1px solid #d7dfe5;
+}
+
+.graph-actions button:disabled {
+  color: #767676;
+  cursor: default;
+}
+.graph-actions button[aria-pressed="true"] {
+  background: #e3f1fc;
+  color: #005a9e;
+}
+.graph-actions button:focus-visible {
+  outline: 2px solid #0067b8;
+  outline-offset: -2px;
+}
+.graph-detail-side .graph-actions button:enabled {
+  color: #005a9e;
+}

@@ -1,0 +1,706 @@
+import type { editor } from 'monaco-editor/editor/editor.api.js';
+import type { FlowDocument, UploadRejection, UploadResult } from '../../../contracts/editor.js';
+import type { TransportError } from '../../../contracts/protocol.js';
+import { type Advisory, analyzeDefinition, type SourceSpan } from '../../../core/analysis.js';
+import { structurallyEqual } from '../../../core/definition.js';
+import {
+  AmbiguousAnswer,
+  type AnswerChoice,
+  applyAnswer,
+  MAX_PATCH_OPERATIONS,
+  type PatchEnvelope,
+  PatchError,
+  parseAnswer,
+} from '../../../core/patch.js';
+import { type PatchReviewChange, reviewPatchChanges } from '../../../core/patch-review.js';
+import { buildPrompt, type PromptFollowUp } from '../../../core/prompt.js';
+import { planRecurrence, type RecurrenceForm } from '../../../core/recurrence.js';
+import { ApiFailure } from '../../api/client.js';
+
+export type EditorIssue =
+  | 'STALE_OPERATION'
+  | 'CLIPBOARD_EMPTY'
+  | 'CLIPBOARD_FAILED'
+  | 'CHAT_URL_INVALID'
+  | 'EDITOR_FAILED';
+export class EditorError extends Error {
+  constructor(readonly code: EditorIssue) {
+    super(code);
+  }
+}
+type Dependencies = {
+  hash: (text: string) => Promise<string>;
+  copy: (text: string) => Promise<void>;
+  paste: () => Promise<string>;
+  open: (url: string) => void;
+  upload: (id: string, text: string) => Promise<UploadResult>;
+  reconcile: (id: string, acknowledgeUnchanged?: true) => Promise<UploadResult>;
+};
+type Explanation = Pick<PatchEnvelope, 'summary' | 'messageMarkdown'>;
+type Recovery = 'upload' | 'designer';
+type Prompt = {
+  kind: 'prompt';
+  text: string;
+  openUrl: string | null;
+  copied: boolean;
+  recovery?: Recovery;
+};
+type GenerateOptions = {
+  language: string;
+  describeIssue: (issue: Advisory) => string;
+  normal?: boolean;
+  url?: string | null;
+  supplement?: string | undefined;
+  recovery?: Recovery;
+};
+type Workflow = {
+  current: 1 | 2 | 3 | 4 | 5 | null;
+  completed: readonly number[];
+  recovery: boolean;
+};
+type SentPrompt = { text: string; openUrl: string; version: number; recopyFailed: boolean };
+type Handoff = (
+  | { kind: 'compose' | 'edited' }
+  | { kind: 'stale'; previousResponse: string }
+  | { kind: 'choices'; choices: readonly AnswerChoice[] }
+  | Prompt
+  | { kind: 'repair'; error: string; previousResponse: string }
+  | { kind: 'question'; question: string }
+  | ({ kind: 'empty' | 'unchanged' | 'applied' } & Explanation)
+  | ({
+      kind: 'review';
+      open: boolean;
+      snapshot: ReturnType<EditorController['capture']>;
+      next: string;
+      changes: PatchReviewChange[];
+      choice?: AnswerChoice;
+    } & Explanation)
+) & { choices?: readonly AnswerChoice[] };
+
+export class EditorController {
+  handoff: Handoff = { kind: 'compose' };
+  sentPrompt: SentPrompt | null = null;
+  request = '';
+  answer = '';
+  busy = false;
+  writing = false;
+  uploadState: UploadResult['outcome'] | 'idle' | 'drift' | 'expired' | 'failed' = 'idle';
+  uploadError: TransportError | null = null;
+  rejection: UploadRejection | null = null;
+  private awaitingUploadRepair = false;
+  private appliedRequest: ({ request: string; answer: string } & Explanation) | null = null;
+  get designerExplanation() {
+    return this.handoff.kind === 'prompt' && this.handoff.recovery === 'designer'
+      ? this.appliedRequest
+      : null;
+  }
+  private suspendedRequest: string | null = null;
+  private submittedVersion: number | null = null;
+  private readonly initialVersionId: number;
+  error = '';
+  errorPath: string | null = null;
+  appliedLocations: { path: string; kind: PatchReviewChange['kind']; span: SourceSpan }[] = [];
+  private alive = true;
+  private cachedAnalysis: { version: number; value: ReturnType<typeof analyzeDefinition> } | null =
+    null;
+  private cachedOriginal: { version: number; value: ReturnType<typeof analyzeDefinition> } | null =
+    null;
+  private cachedDirty: { original: number; modified: number; value: boolean } | null = null;
+  get originalAnalysis() {
+    const version = this.original.getVersionId();
+    if (this.cachedOriginal?.version !== version)
+      this.cachedOriginal = { version, value: analyzeDefinition(this.original.getValue()) };
+    return this.cachedOriginal.value;
+  }
+  get analysis() {
+    const version = this.modified.getVersionId();
+    if (this.cachedAnalysis?.version !== version)
+      this.cachedAnalysis = { version, value: analyzeDefinition(this.modified.getValue()) };
+    return this.cachedAnalysis.value;
+  }
+  private subscription: { dispose: () => void };
+  constructor(
+    public document: FlowDocument,
+    readonly original: editor.ITextModel,
+    readonly modified: editor.ITextModel,
+    private deps: Dependencies,
+    private changed: () => void,
+  ) {
+    this.initialVersionId = modified.getVersionId();
+    if (document.pendingText !== null) {
+      this.uploadState = 'unknown';
+      this.submittedVersion = modified.getVersionId();
+    }
+    this.subscription = modified.onDidChangeContent(() => {
+      this.appliedLocations = [];
+      this.appliedRequest = null;
+      this.sentPrompt = null;
+      this.restoreDraft();
+      this.rejection = null;
+      if (['verified', 'unchanged', 'failed'].includes(this.uploadState)) {
+        this.uploadState = 'idle';
+        this.uploadError = null;
+      }
+      const hadReview = this.handoff.kind === 'review';
+      this.clearHandoff('edited');
+      if (hadReview) this.error = 'STALE_OPERATION';
+      this.changed();
+    });
+  }
+  get valid() {
+    return this.analysis.ok;
+  }
+  get canUndo(): boolean {
+    if (this.document.capability === 'draft') return false;
+    const model = this.modified as unknown as { canUndo?: () => boolean };
+    return typeof model.canUndo === 'function'
+      ? model.canUndo()
+      : this.modified.getVersionId() !== this.initialVersionId;
+  }
+  get canRedo(): boolean {
+    if (this.document.capability === 'draft') return false;
+    const model = this.modified as unknown as { canRedo?: () => boolean };
+    return typeof model.canRedo === 'function' ? model.canRedo() : false;
+  }
+  get hasTextChanges() {
+    if (this.dirty) return true;
+    if (this.uploadState === 'verified' && this.submittedVersion === this.modified.getVersionId())
+      return false;
+    return this.modified.getValue() !== this.original.getValue();
+  }
+  get dirty() {
+    const before = this.original.getVersionId();
+    const after = this.modified.getVersionId();
+    if (this.cachedDirty?.original === before && this.cachedDirty.modified === after)
+      return this.cachedDirty.value;
+    const current = this.analysis;
+    const original = this.originalAnalysis;
+    const value =
+      current.ok && original.ok
+        ? !structurallyEqual(current.definition, original.definition)
+        : this.modified.getValue() !== this.original.getValue();
+    this.cachedDirty = { original: before, modified: after, value };
+    return value;
+  }
+  get offerUpload() {
+    return (
+      this.document.capability === 'writable' &&
+      !this.uncertain &&
+      !this.needsReload &&
+      !this.rejection &&
+      this.uploadError !== 'FLOW_WRITE_PROTECTED' &&
+      this.dirty &&
+      !this.writing
+    );
+  }
+  get writable() {
+    return this.offerUpload && this.valid && !this.busy;
+  }
+  get uncertain() {
+    return this.uploadState === 'unknown' || this.uploadState === 'conflict';
+  }
+  get needsReload() {
+    return ['conflict', 'drift', 'expired'].includes(this.uploadState);
+  }
+  get workflow(): Workflow {
+    const recovery = this.uploadState !== 'idle' && this.uploadState !== 'verified';
+    const completed = [];
+    if (this.request.trim()) completed.push(1);
+    if (this.sentPrompt) completed.push(2);
+    if (this.handoff.kind === 'applied' || this.designerExplanation) completed.push(3);
+    if (this.uploadState === 'verified' && !this.dirty) completed.push(4);
+    return { current: this.currentStep(recovery), completed, recovery };
+  }
+  private currentStep(recovery: boolean): Workflow['current'] {
+    if (this.writing) return 4;
+    if (recovery) return this.awaitingUploadRepair ? 3 : 5;
+    if (this.document.capability === 'draft') return null;
+    const state = this.handoff;
+    switch (state.kind) {
+      case 'edited':
+        if (this.offerUpload) return 4;
+        if (this.uploadState === 'verified') return null;
+        return this.request.trim() ? 2 : 1;
+      case 'compose':
+        if (
+          this.answer.trim() ||
+          this.sentPrompt ||
+          this.error === 'CLIPBOARD_EMPTY' ||
+          this.error === 'CLIPBOARD_FAILED'
+        )
+          return 3;
+        if (this.request.trim()) return 2;
+        if (this.offerUpload) return 4;
+        return this.uploadState === 'verified' ? null : 1;
+      case 'prompt':
+        return state.openUrl && !state.copied ? 2 : 3;
+      case 'applied':
+      case 'empty':
+      case 'unchanged':
+        return this.offerUpload ? 4 : null;
+      default:
+        return 3;
+    }
+  }
+  private capture() {
+    return {
+      model: this.modified,
+      version: this.modified.getVersionId(),
+      text: this.modified.getValue(),
+    };
+  }
+  private check(snapshot: ReturnType<EditorController['capture']>) {
+    if (
+      !this.alive ||
+      this.modified !== snapshot.model ||
+      this.modified.getVersionId() !== snapshot.version
+    )
+      throw new EditorError('STALE_OPERATION');
+  }
+  private clearHandoff(kind: 'compose' | 'edited' = 'compose') {
+    this.handoff = { kind };
+    this.error = '';
+    this.errorPath = null;
+  }
+  changeRequest(request: string) {
+    if (this.request === request) return;
+    this.suspendedRequest = null;
+    this.request = request;
+    this.editRequest();
+  }
+  private restoreDraft() {
+    this.awaitingUploadRepair = false;
+    this.request = this.suspendedRequest ?? this.request;
+    this.suspendedRequest = null;
+  }
+  editRequest(another = false) {
+    if (
+      another &&
+      (this.handoff.kind !== 'applied' || this.request === this.appliedRequest?.request)
+    )
+      this.request = '';
+    this.restoreDraft();
+    this.sentPrompt = null;
+    this.clearHandoff();
+    this.answer = '';
+    this.changed();
+  }
+  private async run(action: () => Promise<void>) {
+    if (this.busy || !this.alive) return;
+    this.busy = true;
+    this.error = '';
+    this.errorPath = null;
+    this.changed();
+    try {
+      await action();
+    } catch (error) {
+      if (this.alive) {
+        this.error =
+          error instanceof ApiFailure || error instanceof PatchError || error instanceof EditorError
+            ? error.code
+            : 'EDITOR_FAILED';
+        this.errorPath = error instanceof PatchError ? error.path : null;
+      }
+    } finally {
+      this.busy = false;
+      this.writing = false;
+      if (this.alive) this.changed();
+    }
+  }
+  generate({
+    language,
+    url = null,
+    describeIssue,
+    supplement = '',
+    recovery,
+    normal = false,
+  }: GenerateOptions) {
+    const state = this.handoff;
+    const request = this.request;
+    let promptRequest = request;
+    let followUp: PromptFollowUp | undefined;
+    if (recovery) {
+      const reason = this.rejection;
+      if (reason?.kind !== 'definition') return Promise.resolve();
+      promptRequest = this.appliedRequest?.request ?? '';
+      followUp = {
+        kind: recovery,
+        provider: this.document.provider ?? 'dataverse',
+        error: JSON.stringify(reason),
+        ...(this.appliedRequest ? { previousResponse: this.appliedRequest.answer } : {}),
+      };
+    } else if (!normal && state.kind === 'repair') followUp = state;
+    else if (!normal && state.kind === 'stale') {
+      followUp = {
+        kind: 'repair',
+        error: 'PATCH_BASE_MISMATCH',
+        previousResponse: state.previousResponse,
+      };
+    } else if (!normal && state.kind === 'question') {
+      promptRequest = [request, state.question, supplement.trim()].filter(Boolean).join('\n\n');
+    }
+    const openChat = !recovery && (normal || state.kind === 'compose');
+    return this.run(async () => {
+      if (!url && openChat) throw new EditorError('CHAT_URL_INVALID');
+      const snapshot = this.capture();
+      const parsed = this.analysis;
+      if (!parsed.ok) throw new PatchError('PATCH_RESULT_INVALID');
+      const hash = await this.deps.hash(JSON.stringify(parsed.definition));
+      this.check(snapshot);
+      if (this.request !== request || this.handoff !== state)
+        throw new EditorError('STALE_OPERATION');
+      const text = buildPrompt({
+        flowName: this.document.name,
+        language,
+        definition: parsed.definition,
+        hash,
+        request: promptRequest,
+        diagnostics: parsed.issues.map((issue) => ({
+          code: issue.code,
+          subject: issue.subject,
+          path: issue.action.pointer,
+          message: describeIssue(issue),
+        })),
+        ...(followUp ? { followUp } : {}),
+      });
+      if (recovery && request && request !== promptRequest) this.suspendedRequest ??= request;
+      this.request = promptRequest;
+      if (recovery || openChat) this.awaitingUploadRepair = false;
+      if (openChat || (request !== promptRequest && recovery)) this.sentPrompt = null;
+      if (!openChat) this.answer = '';
+      this.handoff = {
+        kind: 'prompt',
+        text,
+        openUrl: openChat ? url : null,
+        copied: false,
+        ...(recovery ? { recovery } : {}),
+      };
+      await this.copyPrompt(this.handoff);
+    });
+  }
+  private async copyPrompt(prompt: Prompt) {
+    try {
+      await this.deps.copy(prompt.text);
+    } catch {
+      if (this.handoff !== prompt) throw new EditorError('STALE_OPERATION');
+      prompt.copied = false;
+      throw new EditorError('CLIPBOARD_FAILED');
+    }
+    if (!this.alive || this.handoff !== prompt) throw new EditorError('STALE_OPERATION');
+    this.finishCopy(prompt);
+  }
+  private finishCopy(prompt: Prompt) {
+    prompt.copied = true;
+    if (prompt.recovery === 'upload') this.awaitingUploadRepair = true;
+    if (!prompt.openUrl) return;
+    this.sentPrompt = {
+      text: prompt.text,
+      openUrl: prompt.openUrl,
+      version: this.modified.getVersionId(),
+      recopyFailed: false,
+    };
+    this.deps.open(prompt.openUrl);
+  }
+  async recopyRequest() {
+    const prompt = this.sentPrompt;
+    if (!prompt || !this.alive || this.busy || prompt.version !== this.modified.getVersionId())
+      return;
+    this.busy = true;
+    this.changed();
+    try {
+      await this.deps.copy(prompt.text);
+      prompt.recopyFailed = false;
+    } catch {
+      prompt.recopyFailed = true;
+    } finally {
+      this.busy = false;
+      if (this.alive) this.changed();
+    }
+  }
+  copyManual() {
+    const prompt = this.handoff;
+    if (prompt.kind === 'prompt') return this.run(() => this.copyPrompt(prompt));
+  }
+  markCopied() {
+    const prompt = this.handoff;
+    if (this.busy || prompt.kind !== 'prompt' || prompt.copied) return;
+    this.error = '';
+    this.finishCopy(prompt);
+    this.changed();
+  }
+  get review() {
+    return this.handoff.kind === 'review' && this.handoff.open ? this.handoff : null;
+  }
+  changeAnswer(answer: string) {
+    if (answer === this.answer) return;
+    this.answer = answer;
+    this.clearHandoff();
+    this.changed();
+  }
+  preparePatch(fromClipboard = false, choice?: AnswerChoice) {
+    if (this.document.capability === 'draft') return Promise.resolve();
+    return this.run(async () => {
+      const snapshot = this.capture();
+      const request = this.request;
+      const choices = this.handoff.choices;
+      if (choice && (fromClipboard || !choices?.includes(choice)))
+        throw new EditorError('STALE_OPERATION');
+      let answer = this.answer;
+      if (fromClipboard) {
+        try {
+          answer = await this.deps.paste();
+        } catch {
+          throw new EditorError('CLIPBOARD_FAILED');
+        }
+        this.check(snapshot);
+        if (this.request !== request) throw new EditorError('STALE_OPERATION');
+        if (!answer.trim()) throw new EditorError('CLIPBOARD_EMPTY');
+        this.answer = answer;
+      }
+      this.clearHandoff();
+      const alternatives = choice && choices ? { choices } : {};
+      const response = choice?.text ?? answer;
+      try {
+        const envelope = parseAnswer(response);
+        const parsed = this.analysis;
+        if (!parsed.ok) throw new PatchError('PATCH_RESULT_INVALID');
+        const hash = await this.deps.hash(JSON.stringify(parsed.definition));
+        this.check(snapshot);
+        if (this.answer !== answer || this.request !== request)
+          throw new EditorError('STALE_OPERATION');
+        const candidate = applyAnswer(parsed.definition, envelope, hash);
+        const next = candidate.text;
+        const changes = reviewPatchChanges(parsed, candidate).sort(
+          (a, b) => Number(b.connection) - Number(a.connection),
+        );
+        const explanation = {
+          summary: envelope.summary,
+          ...(envelope.messageMarkdown ? { messageMarkdown: envelope.messageMarkdown } : {}),
+        };
+        const question = [envelope.messageMarkdown, envelope.summary].find((value) =>
+          value?.trimStart().startsWith('NEEDS_INFORMATION:'),
+        );
+        if (changes.length) {
+          this.handoff = {
+            kind: 'review',
+            open: true,
+            snapshot,
+            next,
+            changes,
+            ...explanation,
+            ...(choice ? { choice } : {}),
+            ...alternatives,
+          };
+        } else if (!envelope.patch.length && question) {
+          this.handoff = {
+            kind: 'question',
+            ...alternatives,
+            question:
+              question.trimStart().slice('NEEDS_INFORMATION:'.length).trim() ||
+              envelope.messageMarkdown ||
+              envelope.summary,
+          };
+        } else {
+          this.handoff = {
+            kind: envelope.patch.length ? 'unchanged' : 'empty',
+            ...explanation,
+            ...alternatives,
+          };
+        }
+      } catch (error) {
+        if (error instanceof AmbiguousAnswer) {
+          this.handoff = { kind: 'choices', choices: error.choices };
+          return;
+        }
+        if (error instanceof PatchError) {
+          if (error.code === 'PATCH_BASE_MISMATCH')
+            this.handoff = { kind: 'stale', previousResponse: response, ...alternatives };
+          else {
+            const diagnostic =
+              error.code === 'PATCH_TOO_LARGE'
+                ? 'Use at most ' +
+                  MAX_PATCH_OPERATIONS +
+                  ' operations. Combine related edits at a common parent and preserve all unrelated fields.'
+                : error.path === null
+                  ? error.code
+                  : `${error.code}: ${JSON.stringify(error.path)}`;
+            this.handoff = {
+              kind: 'repair',
+              error: diagnostic,
+              previousResponse: response,
+              ...alternatives,
+            };
+          }
+        }
+        throw error;
+      }
+    });
+  }
+  cancelPatch() {
+    const review = this.review;
+    if (review?.choices) this.handoff = { kind: 'choices', choices: review.choices };
+    else if (review) review.open = false;
+    this.changed();
+  }
+  reopenPatch() {
+    if (this.handoff.kind !== 'review' || this.busy) return;
+    this.error = '';
+    this.handoff.open = true;
+    this.changed();
+  }
+  confirmPatch() {
+    return this.run(async () => {
+      const review = this.review;
+      if (!review) return;
+      this.check(review.snapshot);
+      if (this.document.capability === 'draft') throw new EditorError('STALE_OPERATION');
+      if (review.choice) this.answer = review.choice.text;
+      const appliedRequest = { request: this.request, answer: this.answer };
+      const explanation = {
+        summary: review.summary,
+        ...(review.messageMarkdown ? { messageMarkdown: review.messageMarkdown } : {}),
+      };
+      const sentPrompt = this.sentPrompt;
+      this.clearHandoff();
+      this.modified.pushStackElement();
+      this.modified.pushEditOperations(
+        [],
+        [{ range: this.modified.getFullModelRange(), text: review.next }],
+        () => null,
+      );
+      this.modified.pushStackElement();
+      const analysis = this.analysis;
+      if (analysis.ok) {
+        this.appliedLocations = review.changes.map(({ path, kind, after }) => {
+          const { keys, values } = analysis.source;
+          let target = path;
+          // A deletion has no Modified span. Jump to its nearest surviving container.
+          while (target && !values.has(target)) target = target.slice(0, target.lastIndexOf('/'));
+          const span = (kind === 'removed' || (after !== null && typeof after === 'object')
+            ? keys.get(target)
+            : values.get(target)) ?? { start: 0, end: 0 };
+          return { path, kind, span };
+        });
+      }
+      this.appliedRequest = { ...appliedRequest, ...explanation };
+      this.sentPrompt = sentPrompt;
+      this.handoff = { kind: 'applied', ...explanation };
+    });
+  }
+  closeAppliedLocations() {
+    this.appliedLocations = [];
+    this.changed();
+  }
+  dismissRejection() {
+    if (this.uncertain || this.needsReload || this.writing) return;
+    this.awaitingUploadRepair = false;
+    this.rejection = null;
+    this.uploadState = 'idle';
+    this.uploadError = null;
+    if (this.handoff.kind === 'prompt' && this.handoff.recovery) return this.editRequest();
+    this.changed();
+  }
+  private accept(result: UploadResult) {
+    this.rejection =
+      this.submittedVersion === this.modified.getVersionId() ? (result.rejection ?? null) : null;
+    this.uploadState = result.outcome;
+    this.uploadError = null;
+    if (result.outcome === 'verified' && result.document) {
+      this.document = result.document;
+      this.original.setValue(result.document.text);
+    }
+  }
+  upload() {
+    if (!this.writable) return Promise.resolve();
+    return this.run(async () => {
+      const snapshot = this.capture();
+      this.submittedVersion = snapshot.version;
+      this.rejection = null;
+      this.writing = true;
+      this.uploadState = 'idle';
+      this.uploadError = null;
+      this.changed();
+      try {
+        const result = await this.deps.upload(this.document.sessionId, snapshot.text);
+        if (this.alive) this.accept(result);
+      } catch (error) {
+        if (!this.alive) return;
+        const code = error instanceof ApiFailure ? error.code : null;
+        if (code === 'REMOTE_DRIFT') this.uploadState = 'drift';
+        else if (code === 'DOCUMENT_EXPIRED') this.uploadState = 'expired';
+        else if (
+          code &&
+          [
+            'REQUEST_INVALID',
+            'REQUEST_TOO_LARGE',
+            'ORIGIN_REJECTED',
+            'METHOD_NOT_ALLOWED',
+            'NOT_FOUND',
+            'DOCUMENT_INVALID',
+            'FLOW_WRITE_PROTECTED',
+            'BACKUP_FAILED',
+            'AUTH_REQUIRED',
+            'AUTH_BUSY',
+            'MICROSOFT_UNAVAILABLE',
+            'INVENTORY_INVALID',
+          ].includes(code)
+        ) {
+          this.uploadState = 'failed';
+          this.uploadError = code;
+        } else {
+          this.uploadState = 'unknown';
+          this.uploadError = code === 'UPLOAD_PENDING' ? null : code;
+        }
+      }
+    });
+  }
+  reconcile(acknowledgeUnchanged?: true) {
+    if (this.uploadState !== 'unknown') return Promise.resolve();
+    return this.run(async () => {
+      this.uploadError = null;
+      try {
+        const result = await this.deps.reconcile(this.document.sessionId, acknowledgeUnchanged);
+        if (this.alive) this.accept(result);
+      } catch (error) {
+        if (!this.alive) return;
+        if (error instanceof ApiFailure && error.code === 'DOCUMENT_EXPIRED')
+          this.uploadState = 'expired';
+        else if (error instanceof ApiFailure) this.uploadError = error.code;
+        else throw error;
+      }
+    });
+  }
+  dispose() {
+    this.alive = false;
+    this.clearHandoff();
+    this.subscription.dispose();
+  }
+  setRecurrence(name: string, form: RecurrenceForm, version: number) {
+    if (this.document.capability === 'draft') return Promise.resolve();
+    return this.run(async () => {
+      if (this.modified.getVersionId() !== version) throw new EditorError('STALE_OPERATION');
+      const edit = planRecurrence(this.analysis, name, form);
+      if (!edit.ok) throw new EditorError('STALE_OPERATION');
+      if (!edit.changed) return;
+      const start = this.modified.getPositionAt(edit.span.start);
+      const end = this.modified.getPositionAt(edit.span.end);
+      this.modified.pushStackElement();
+      this.modified.pushEditOperations(
+        [],
+        [
+          {
+            range: {
+              startLineNumber: start.lineNumber,
+              startColumn: start.column,
+              endLineNumber: end.lineNumber,
+              endColumn: end.column,
+            },
+            text: edit.replacement,
+          },
+        ],
+        () => null,
+      );
+      this.modified.pushStackElement();
+    });
+  }
+}

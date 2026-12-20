@@ -1,0 +1,60 @@
+{
+  "name": "flow-slate",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Windows-local Power Automate JSON editing through manual AI chat handoff.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "dev": "npm run compile:node && node .cache/node/server/development.js",
+    "start": "node dist/server/main.mjs",
+    "typecheck": "tsc -p tsconfig.web.json && tsc -p tsconfig.server.json",
+    "format": "biome check --write .",
+    "check": "npm run typecheck && biome check . && node scripts/architecture.mjs",
+    "compile:node": "tsc -p tsconfig.node.json",
+    "test:unit": "node scripts/run-unit-tests.mjs",
+    "test": "npm run compile:node && npm run test:unit",
+    "build": "vite build --config vite.config.ts && vite build --config vite.server.config.ts",
+    "test:browser": "npm run compile:node && npm run test:browser:run",
+    "test:browser:run": "playwright test",
+    "stage:check": "node scripts/stage-check.mjs",
+    "verify": "npm run check && npm test && npm run build && npm run package:check && npm run test:browser:run",
+    "benchmark:browsing": "node scripts/benchmark-browsing.mjs",
+    "maintenance:deps": "node scripts/dependency-status.mjs",
+    "package": "node scripts/package.mjs",
+    "package:check": "node scripts/package-check.mjs"
+  },
+  "dependencies": {
+    "@fluentui/react-components": "9.75.3",
+    "@tanstack/react-query": "5.108.4",
+    "cytoscape": "3.35.0",
+    "elkjs": "0.12.2",
+    "i18next": "27.2.10",
+    "monaco-editor": "0.58.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "react-i18next": "18.0.3",
+    "react-router-dom": "7.18.7",
+    "zod": "4.6.7"
+  },
+  "overrides": {
+    "monaco-editor": {
+      "dompurify": "3.5.0"
+    }
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
+    "@biomejs/biome": "2.6.9",
+    "@playwright/test": "1.65.1",
+    "@types/cytoscape": "3.31.0",
+    "@types/node": "22.20.7",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.0",
+    "typescript": "6.0.3",
+    "vite": "8.4.0"
+  }
+}

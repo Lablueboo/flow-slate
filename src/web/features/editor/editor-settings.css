@@ -1,0 +1,56 @@
+.editor-settings[role] {
+  box-sizing: border-box;
+  width: min(320px, calc(100vw - 24px));
+  max-height: min(480px, calc(100dvh - 80px));
+  padding: 14px 16px 12px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--border-popover);
+  border-radius: var(--radius-surface);
+  box-shadow: var(--shadow-popover);
+  background: var(--surface);
+  color: var(--ink);
+  z-index: 25;
+}
+.editor-settings h2 {
+  margin: 0 0 10px;
+  font-size: 16px;
+}
+.editor-settings label {
+  display: grid;
+  grid-template-columns: 20px 1fr auto;
+  align-items: center;
+  min-height: 36px;
+  gap: 10px;
+}
+.editor-settings label > svg {
+  color: #465862;
+}
+.editor-settings input,
+.editor-settings select {
+  justify-self: end;
+}
+.editor-settings select {
+  width: 108px;
+  min-height: 32px;
+  padding: 4px 6px;
+  color: inherit;
+  font: inherit;
+}
+.editor-settings label:has(select) + label:has(select) {
+  margin-block-start: 4px;
+}
+.editor-settings input {
+  inline-size: 16px;
+  block-size: 16px;
+  margin-inline-end: 4px;
+  accent-color: #0f6cbd;
+}
+.editor-settings-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid #e1e5e8;
+}

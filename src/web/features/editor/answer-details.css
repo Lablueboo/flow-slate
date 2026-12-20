@@ -1,0 +1,54 @@
+.answer-details {
+  color: #344353;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.answer-details summary {
+  color: #425970;
+  cursor: pointer;
+  width: fit-content;
+  padding: 4px 0;
+}
+.answer-details summary:hover {
+  color: #005a9e;
+}
+.answer-details svg {
+  width: 16px;
+  height: 16px;
+  margin-inline-end: 6px;
+  vertical-align: -3px;
+}
+.answer-content {
+  line-height: 1.55;
+  max-block-size: min(14rem, 33dvh);
+  overflow: auto;
+  padding: 4px 8px 4px 0;
+}
+.answer-markdown {
+  overflow-wrap: anywhere;
+}
+.answer-content > p,
+.answer-markdown > * {
+  margin: 4px 0;
+}
+.answer-markdown :is(h3, h4, h5) {
+  font-size: inherit;
+  margin-block-start: 8px;
+}
+.answer-markdown :is(ul, ol) {
+  padding-inline-start: 1.5em;
+}
+.answer-markdown blockquote {
+  padding-inline-start: 1em;
+  color: #53606d;
+}
+.answer-markdown pre {
+  white-space: pre-wrap;
+}
+.answer-markdown code {
+  font-size: 0.94em;
+  background: #f0f3f5;
+}
+.answer-markdown a {
+  color: #005a9e;
+}

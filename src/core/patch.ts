@@ -1,0 +1,200 @@
+import { analyzeDefinition } from './analysis.js';
+import { type FlowDefinition, isRecord, structurallyEqual } from './definition.js';
+export const PATCH_ISSUES = [
+  'PATCH_INVALID',
+  'PATCH_AMBIGUOUS',
+  'PATCH_TOO_LARGE',
+  'PATCH_BASE_MISMATCH',
+  'PATCH_PATH_INVALID',
+  'PATCH_RESULT_INVALID',
+] as const;
+export class PatchError extends Error {
+  constructor(
+    public readonly code: (typeof PATCH_ISSUES)[number],
+    public readonly path: string | null = null,
+  ) {
+    super(code);
+  }
+}
+export type PatchOperation = { op: 'add' | 'remove' | 'replace'; path: string; value?: unknown };
+export type PatchEnvelope = {
+  baseSha256: string;
+  summary: string;
+  patch: PatchOperation[];
+  messageMarkdown?: string;
+};
+export const MAX_PATCH_OPERATIONS = 500;
+export function pointer(path: string): string[] {
+  if (path === '') return [];
+  if (!path.startsWith('/')) throw new PatchError('PATCH_PATH_INVALID', path);
+  return path
+    .slice(1)
+    .split('/')
+    .map((part) => {
+      if (/~(?![01])/.test(part)) throw new PatchError('PATCH_PATH_INVALID', path);
+      const token = part.replace(/~1/g, '/').replace(/~0/g, '~');
+      if (['__proto__', 'constructor', 'prototype'].includes(token))
+        throw new PatchError('PATCH_PATH_INVALID', path);
+      return token;
+    });
+}
+export type AnswerChoice = {
+  text: string;
+  summary: string;
+  count: number;
+  firstPath?: string;
+  firstValue?: string;
+};
+export class AmbiguousAnswer extends PatchError {
+  constructor(readonly choices: readonly AnswerChoice[]) {
+    super('PATCH_AMBIGUOUS');
+  }
+}
+
+function* scanAnswers(text: string) {
+  // Only consider whole top-level objects. An example nested inside an array or
+  // another response must never become the user's edit.
+  let depth = 0;
+  let start = 0;
+  let quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quoted) {
+      if (ch === '\\') i++;
+      else if (ch === '"') quoted = false;
+    } else if (depth && ch === '"') quoted = true;
+    else if (ch === '{' || ch === '[') {
+      if (depth++ === 0) start = i;
+    } else if (depth && (ch === '}' || ch === ']') && --depth === 0) {
+      const body = text.slice(start, i + 1);
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(body);
+      } catch {
+        continue;
+      }
+      if (
+        !isRecord(parsed) ||
+        !Object.hasOwn(parsed, 'baseSha256') ||
+        !Object.hasOwn(parsed, 'patch') ||
+        !Object.hasOwn(parsed, 'summary')
+      )
+        continue;
+      yield { raw: parsed, text: body };
+    }
+  }
+}
+
+export function parseAnswer(text: string): PatchEnvelope {
+  const candidates: { raw: Record<string, unknown>; text: string }[] = [];
+  const answerBlocks = text.split(/^[ \t]*(?:`{3,}|~{3,})[\w+. \t-]*$/m);
+  for (const block of answerBlocks) {
+    for (const candidate of scanAnswers(block)) {
+      if (!candidates.some((prior) => structurallyEqual(prior.raw, candidate.raw)))
+        candidates.push(candidate);
+    }
+  }
+  if (candidates.length > 1) {
+    throw new AmbiguousAnswer(
+      candidates.map(({ raw, text }) => {
+        const patch = Array.isArray(raw.patch) ? raw.patch : [];
+        const first = patch[0];
+        const path = first?.path;
+        return {
+          text,
+          summary: typeof raw.summary === 'string' ? raw.summary : '',
+          count: patch.length,
+          ...(first?.value !== undefined ? { firstValue: JSON.stringify(first.value) } : {}),
+          ...(typeof path === 'string' ? { firstPath: path } : {}),
+        };
+      }),
+    );
+  }
+  return validateAnswer(candidates[0]?.raw);
+}
+
+function validateAnswer(raw: unknown): PatchEnvelope {
+  if (
+    !isRecord(raw) ||
+    Object.keys(raw).some(
+      (key) => !['baseSha256', 'summary', 'patch', 'messageMarkdown'].includes(key),
+    ) ||
+    typeof raw.baseSha256 !== 'string' ||
+    !/^[a-f0-9]{64}$/.test(raw.baseSha256) ||
+    typeof raw.summary !== 'string' ||
+    !raw.summary.trim() ||
+    !Array.isArray(raw.patch) ||
+    (raw.messageMarkdown !== undefined &&
+      (typeof raw.messageMarkdown !== 'string' || !raw.messageMarkdown.trim()))
+  )
+    throw new PatchError('PATCH_INVALID');
+  if (raw.patch.length > MAX_PATCH_OPERATIONS) throw new PatchError('PATCH_TOO_LARGE');
+  for (const operation of raw.patch) {
+    if (
+      !isRecord(operation) ||
+      typeof operation.op !== 'string' ||
+      !['add', 'remove', 'replace'].includes(operation.op) ||
+      typeof operation.path !== 'string' ||
+      Object.keys(operation).some((key) => !['op', 'path', 'value', 'comment'].includes(key)) ||
+      (operation.comment !== undefined && typeof operation.comment !== 'string') ||
+      (operation.op !== 'remove' && !Object.hasOwn(operation, 'value'))
+    )
+      throw new PatchError('PATCH_INVALID');
+    pointer(operation.path);
+    delete operation.comment;
+  }
+  return raw as PatchEnvelope;
+}
+function arrayIndex(token: string, length: number, append: boolean, path: string): number {
+  if (append && token === '-') return length;
+  const index = Number(token);
+  if (
+    !/^(0|[1-9]\d*)$/.test(token) ||
+    !Number.isSafeInteger(index) ||
+    index > length - (append ? 0 : 1)
+  )
+    throw new PatchError('PATCH_PATH_INVALID', path);
+  return index;
+}
+export function applyAnswer(definition: FlowDefinition, envelope: PatchEnvelope, hash: string) {
+  if (envelope.baseSha256 !== hash) throw new PatchError('PATCH_BASE_MISMATCH');
+  // All operations affect only this detached copy. Failure never returns partial work.
+  let result: unknown = structuredClone(definition);
+  for (const operation of envelope.patch) {
+    const { path } = operation;
+    const tokens = pointer(path);
+    if (!tokens.length) {
+      if (operation.op === 'remove') throw new PatchError('PATCH_PATH_INVALID', path);
+      result = structuredClone(operation.value);
+      continue;
+    }
+    let parent = result;
+    for (const token of tokens.slice(0, -1)) {
+      if (Array.isArray(parent)) parent = parent[arrayIndex(token, parent.length, false, path)];
+      else if (isRecord(parent) && Object.hasOwn(parent, token)) parent = parent[token];
+      else throw new PatchError('PATCH_PATH_INVALID', path);
+    }
+    const key = tokens.at(-1) as string;
+    if (Array.isArray(parent)) {
+      const index = arrayIndex(key, parent.length, operation.op === 'add', path);
+      if (operation.op === 'remove') parent.splice(index, 1);
+      else if (operation.op === 'add') parent.splice(index, 0, structuredClone(operation.value));
+      else parent[index] = structuredClone(operation.value);
+    } else if (isRecord(parent)) {
+      if (operation.op !== 'add' && !Object.hasOwn(parent, key))
+        throw new PatchError('PATCH_PATH_INVALID', path);
+      if (operation.op === 'remove') delete parent[key];
+      else parent[key] = structuredClone(operation.value);
+    } else throw new PatchError('PATCH_PATH_INVALID', path);
+  }
+  const next = analyzeDefinition(JSON.stringify(result, null, 2));
+  if (!next.ok) throw new PatchError('PATCH_RESULT_INVALID');
+  return next;
+}
+
+export function fence(text: string, language = 'text'): string {
+  const delimiter = '`'.repeat(
+    Math.max(4, ...Array.from(text.matchAll(/`+/g), (m) => m[0].length + 1)),
+  );
+  return `${delimiter}${language}\n${text}\n${delimiter}`;
+}

@@ -1,0 +1,47 @@
+.recurrence-source {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+  align-content: start;
+  font-size: 14px;
+}
+.recurrence-form > .recurrence-source {
+  margin-top: 12px;
+}
+.recurrence-source .fui-Button {
+  min-height: 32px;
+  color: #005a9e;
+  padding-inline: 8px;
+  background: #f4f6f8;
+}
+.recurrence-source code {
+  flex: 1;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #202830;
+}
+.editor-trigger-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.editor-trigger-list li {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+}
+.editor-trigger-list li + li {
+  border-top: 1px solid #e7ebee;
+}
+.editor-trigger-list strong,
+.editor-trigger-list small {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.editor-trigger-list small {
+  color: #53606d;
+}

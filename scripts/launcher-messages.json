@@ -1,0 +1,50 @@
+{
+  "ja": {
+    "preparing": "Setting up FlowSlate tools for the first run. Administrator rights aren't needed.",
+    "download": "Downloading from official source: {0}",
+    "verify": "Verifying downloaded tools...",
+    "ready": "Ready. Keep this window open while using FlowSlate. Press Ctrl+C to stop.",
+    "prepared": "Tools are ready. Future launches won't need to download them again.",
+    "failed": "Couldn't start FlowSlate. Check the cause below and see Troubleshooting in docs/USER-GUIDE.en.md.",
+    "unsupported": "This CPU architecture isn't supported. 64-bit Windows (x64/ARM64) is required.",
+    "incomplete": "Required files are missing. Extract the entire ZIP into a new writable folder.",
+    "downloadFailed": "Couldn't reach the official download source. Check your network, proxy, and company execution policy.",
+    "nodeIntegrity": "Node.js verification failed. The downloaded runtime won't be used.",
+    "cliIntegrity": "Azure CLI signature or startup check failed. Check your company execution policy and trusted certificates.",
+    "writable": "Can't write to the app folder. Extract the ZIP into a folder where you have write permissions.",
+    "busy": "FlowSlate is already running or setting up in this folder. Use the existing window.",
+    "serverFailed": "Couldn't start FlowSlate. Check the error code shown and make sure the port isn't in use."
+  },
+  "en": {
+    "preparing": "Setting up FlowSlate tools for the first run. Administrator rights aren't needed.",
+    "download": "Downloading from official source: {0}",
+    "verify": "Verifying downloaded tools...",
+    "ready": "Ready. Keep this window open while using FlowSlate. Press Ctrl+C to stop.",
+    "prepared": "Tools are ready. Future launches won't need to download them again.",
+    "failed": "Couldn't start FlowSlate. Check the cause below and see Troubleshooting in docs/USER-GUIDE.en.md.",
+    "unsupported": "This CPU architecture isn't supported. 64-bit Windows (x64/ARM64) is required.",
+    "incomplete": "Required files are missing. Extract the entire ZIP into a new writable folder.",
+    "downloadFailed": "Couldn't reach the official download source. Check your network, proxy, and company execution policy.",
+    "nodeIntegrity": "Node.js verification failed. The downloaded runtime won't be used.",
+    "cliIntegrity": "Azure CLI signature or startup check failed. Check your company execution policy and trusted certificates.",
+    "writable": "Can't write to the app folder. Extract the ZIP into a folder where you have write permissions.",
+    "busy": "FlowSlate is already running or setting up in this folder. Use the existing window.",
+    "serverFailed": "Couldn't start FlowSlate. Check the error code shown and make sure the port isn't in use."
+  },
+  "th": {
+    "preparing": "Setting up FlowSlate tools for the first run. Administrator rights aren't needed.",
+    "download": "Downloading from official source: {0}",
+    "verify": "Verifying downloaded tools...",
+    "ready": "Ready. Keep this window open while using FlowSlate. Press Ctrl+C to stop.",
+    "prepared": "Tools are ready. Future launches won't need to download them again.",
+    "failed": "Couldn't start FlowSlate. Check the cause below and see Troubleshooting in docs/USER-GUIDE.en.md.",
+    "unsupported": "This CPU architecture isn't supported. 64-bit Windows (x64/ARM64) is required.",
+    "incomplete": "Required files are missing. Extract the entire ZIP into a new writable folder.",
+    "downloadFailed": "Couldn't reach the official download source. Check your network, proxy, and company execution policy.",
+    "nodeIntegrity": "Node.js verification failed. The downloaded runtime won't be used.",
+    "cliIntegrity": "Azure CLI signature or startup check failed. Check your company execution policy and trusted certificates.",
+    "writable": "Can't write to the app folder. Extract the ZIP into a folder where you have write permissions.",
+    "busy": "FlowSlate is already running or setting up in this folder. Use the existing window.",
+    "serverFailed": "Couldn't start FlowSlate. Check the error code shown and make sure the port isn't in use."
+  }
+}

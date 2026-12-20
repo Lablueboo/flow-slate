@@ -1,0 +1,131 @@
+.graph-node-details {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--colorNeutralForeground1, #242424);
+}
+
+.graph-node-details :is(dl, dd, p, ul, pre) {
+  margin: 0;
+}
+
+.graph-node-fields {
+  display: grid;
+  gap: 6px;
+}
+
+.graph-node-fields > div {
+  display: grid;
+  grid-template-columns: minmax(0, 37%) minmax(0, 1fr);
+  gap: 8px;
+}
+
+.graph-node-fields dt,
+.graph-node-source {
+  color: var(--colorNeutralForeground2, #424242);
+}
+
+.graph-node-details code {
+  font-family: var(--fontFamilyMonospace, Consolas, monospace);
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+
+.graph-node-details pre {
+  overflow: visible;
+  max-block-size: none;
+  white-space: pre-wrap;
+}
+
+.graph-node-details .graph-node-description {
+  margin-block-start: 8px;
+  white-space: pre-wrap;
+}
+
+.graph-node-section,
+.graph-node-raw {
+  margin-block-start: 10px;
+  padding-block-start: 8px;
+  border-block-start: 1px solid var(--colorNeutralStroke2, #e0e0e0);
+}
+
+.graph-node-section h3,
+.graph-node-raw summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: inherit;
+  font-weight: 600;
+}
+
+.graph-node-section h3 {
+  margin: 0 0 5px;
+}
+
+.graph-node-section h3 svg,
+.graph-node-function,
+.graph-node-raw summary svg {
+  flex: 0 0 16px;
+  inline-size: 16px;
+  block-size: 16px;
+  color: var(--colorNeutralForeground2, #424242);
+}
+
+.graph-node-function {
+  font-family: Georgia, serif;
+  font-style: italic;
+  line-height: 16px;
+  text-align: center;
+}
+
+.graph-node-expressions {
+  display: grid;
+  gap: 4px;
+  padding-inline-start: 0;
+  list-style: none;
+}
+
+.graph-node-raw summary {
+  min-block-size: 28px;
+  border-radius: 4px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.graph-node-raw summary::-webkit-details-marker {
+  display: none;
+}
+
+.graph-node-raw summary:hover {
+  background: var(--colorNeutralBackground1Hover, #f5f5f5);
+}
+
+.graph-node-raw summary:focus-visible {
+  outline: 2px solid var(--colorStrokeFocus2, #242424);
+  outline-offset: 1px;
+}
+
+.graph-node-raw[open] summary svg {
+  transform: rotate(90deg);
+}
+
+.graph-node-raw pre {
+  margin-block-start: 6px;
+}
+
+.graph-node-conditions .graph-node-fields > div {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 3px;
+}
+.graph-workbench[data-placement="bottom"] .graph-node-details {
+  display: grid;
+  gap: 12px 24px;
+  align-items: start;
+  grid-template-columns: repeat(auto-fit, minmax(min(290px, 100%), 1fr));
+}
+.graph-workbench[data-placement="bottom"] :is(.graph-node-section, .graph-node-raw) {
+  border: 0;
+  padding: 0;
+  margin: 0;
+}

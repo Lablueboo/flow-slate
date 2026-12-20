@@ -1,0 +1,44 @@
+.upload-confirmation[open]:not(:has(.patch-review-list)) {
+  max-inline-size: 420px;
+}
+.upload-confirmation h2,
+.upload-concurrency {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+.upload-confirmation :where(h2) svg,
+.upload-concurrency svg {
+  flex: none;
+  align-self: flex-start;
+}
+.upload-confirmation :where(h2) svg {
+  color: #0067b8;
+  margin-top: 3px;
+}
+.upload-concurrency {
+  margin: 0;
+  line-height: 1.5;
+}
+.upload-concurrency svg {
+  color: #76500d;
+}
+.upload-confirmation .upload-concurrency:has(+ *) {
+  margin-block-end: 16px;
+}
+.upload-confirmation:not(:has(.patch-review-list)) .patch-review-actions {
+  border-block-start: 0;
+  padding-block-start: 8px;
+}
+.upload-confirmation .patch-review-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+}
+.confirmation-environment {
+  font-size: 14px;
+  color: #445262;
+  overflow-wrap: anywhere;
+}

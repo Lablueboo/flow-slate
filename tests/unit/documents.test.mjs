@@ -1,0 +1,717 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { uploadResultSchema } from '../../.cache/node/contracts/editor.js';
+import { ROUTES } from '../../.cache/node/contracts/protocol.js';
+import { applicationRoutes } from '../../.cache/node/server/application.js';
+import { createSession } from '../../.cache/node/server/auth/session.js';
+import { createHttpServer } from '../../.cache/node/server/http.js';
+import { createDocuments, localBackup } from '../../.cache/node/server/microsoft/documents.js';
+import { createReader } from '../../.cache/node/server/microsoft/reads.js';
+
+const tenant = '11111111-1111-1111-1111-111111111111';
+const id = '22222222-2222-2222-2222-222222222222';
+const owner = `${tenant}:person@example.test`;
+const definition = {
+  $schema: 'test',
+  contentVersion: '1',
+  triggers: {},
+  actions: { Action: { type: 'Compose', inputs: 'before' } },
+  unknown: { keep: 1 },
+};
+const next = JSON.stringify({
+  ...definition,
+  actions: { Action: { type: 'Compose', inputs: 'after' } },
+});
+function fixture(mode = 'success', componentstate = 0, persist = () => {}) {
+  const oldClient = {
+    properties: {
+      definition,
+      connectionReferences: { shared: { connectionName: 'actual-binding' } },
+      unknown: 'preserve',
+    },
+    unknownRoot: [1, 2],
+  };
+  let row = {
+    workflowid: id,
+    name: 'Flow',
+    clientdata: JSON.stringify(oldClient),
+    category: 5,
+    type: 1,
+    componentstate,
+    '@odata.etag': 'W/"1"',
+  };
+  let wrote = false;
+  let readFailed = false;
+  const reads = [];
+  const writes = [];
+  const backups = [];
+  const session = createSession({
+    tenantId: tenant,
+    save: async () => {},
+    run: async (args) =>
+      args[1] === 'get-access-token'
+        ? {
+            accessToken: `test.${Buffer.from(JSON.stringify({ tid: tenant, oid: id })).toString('base64url')}.test`,
+          }
+        : { tenantId: tenant, user: { name: 'person@example.test' } },
+  });
+  let flowRpDef = definition;
+  const fetchImpl = async (url, options) => {
+    if (options.method === 'GET') reads.push(url);
+    if (new URL(url).hostname === 'api.flow.microsoft.com')
+      return Response.json({
+        name: id,
+        properties: { displayName: 'Local', definition: flowRpDef },
+      });
+    if (options.method === 'PATCH') {
+      writes.push({ url, options });
+      wrote = true;
+      if (mode instanceof Response) return mode;
+      if (mode !== 'reject' && mode !== 'lostUnchanged') {
+        const saved = JSON.parse(JSON.parse(options.body).clientdata);
+        persist(saved.properties.definition);
+        row = {
+          ...row,
+          clientdata: JSON.stringify(saved),
+          '@odata.etag': `W/"${writes.length + 1}"`,
+        };
+      }
+      if (mode === 'mismatch')
+        row = {
+          ...row,
+          clientdata: JSON.stringify({
+            ...oldClient,
+            properties: {
+              ...oldClient.properties,
+              definition: { ...definition, extra: 'external' },
+            },
+          }),
+        };
+      if (mode === 'unknown') readFailed = true;
+      if (mode === 'lost' || mode === 'unknown' || mode === 'lostUnchanged')
+        throw Error('connection lost');
+      return new Response(null, { status: mode === 'reject' ? 412 : 204 });
+    }
+    if (readFailed) throw Error('read unavailable');
+    return Response.json(row);
+  };
+  const service = createDocuments({
+    session,
+    inventory: {
+      environment: () => ({ url: 'https://company.crm.dynamics.com' }),
+      flowRpEnvironmentId: (envId) => envId,
+    },
+    reader: createReader(fetchImpl, async () => {}),
+    fetchImpl,
+    backup: async (value) => {
+      if (mode === 'backupFail') throw Object.assign(Error('backup'), { code: 'BACKUP_FAILED' });
+      backups.push(value);
+    },
+  });
+  return {
+    service,
+    session,
+    reads,
+    writes,
+    backups,
+    oldClient,
+    change: (value) => {
+      row = { ...row, ...value };
+    },
+    changeFlowRp: (nextDefinition) => {
+      flowRpDef = nextDefinition;
+    },
+    recover: () => {
+      readFailed = false;
+    },
+    wrote: () => wrote,
+  };
+}
+test('one conditional upload preserves clientdata/bindings, backs up first and verifies read-back', async () => {
+  const openedOn = '2026-12-10T01:02:03Z';
+  const savedOn = '2026-12-11T04:05:06Z';
+  const f = fixture('success', 0, () => f.change({ statecode: 2, modifiedon: savedOn }));
+  f.change({ statecode: 1, modifiedon: openedOn });
+  const doc = await f.service.load(owner, tenant, id);
+  assert.equal(doc.capability, 'writable');
+  assert.equal(doc.state, 'active');
+  assert.equal(doc.modifiedOn, openedOn);
+  assert.equal(f.reads.length, 1);
+  const selected = new URL(f.reads[0]).searchParams.get('$select').split(',');
+  assert.ok(selected.includes('statecode'));
+  assert.ok(selected.includes('modifiedon'));
+  const result = uploadResultSchema.parse(await f.service.upload(owner, doc.sessionId, next));
+  assert.equal(result.outcome, 'verified');
+  assert.equal(result.document.state, 'inactive');
+  assert.equal(result.document.modifiedOn, savedOn);
+  assert.deepEqual(JSON.parse(result.document.text), JSON.parse(next));
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.writes[0].options.headers['If-Match'], 'W/"1"');
+  const body = JSON.parse(JSON.parse(f.writes[0].options.body).clientdata);
+  assert.deepEqual(
+    body.properties.connectionReferences,
+    f.oldClient.properties.connectionReferences,
+  );
+  assert.equal(body.properties.unknown, 'preserve');
+  assert.deepEqual(body.unknownRoot, [1, 2]);
+  assert.deepEqual(f.backups[0].clientdata, f.oldClient);
+});
+const schedule = { frequency: 'Week', interval: 1, schedule: { weekDays: ['Monday'] } };
+const scheduled = {
+  ...definition,
+  triggers: { 'Weekly/~': { type: 'Recurrence', recurrence: schedule } },
+};
+const trigger = (saved) => saved.triggers['Weekly/~'];
+const supplement = (saved) => {
+  trigger(saved).evaluatedRecurrence = structuredClone(schedule);
+};
+
+test('service-added evaluatedRecurrence verifies, keeps submitted text and updates the remote baseline', async () => {
+  const submitted = JSON.stringify(scheduled);
+  const f = fixture('success', 0, supplement);
+  const doc = await f.service.load(owner, tenant, id);
+  const result = await f.service.upload(owner, doc.sessionId, submitted);
+  assert.equal(result.outcome, 'verified');
+  assert.equal(result.document.text, submitted);
+  assert.equal(result.document.pendingText, null);
+  const edited = { ...scheduled, actions: JSON.parse(next).actions };
+  assert.equal(
+    (await f.service.upload(owner, doc.sessionId, JSON.stringify(edited))).outcome,
+    'verified',
+  );
+  assert.equal(f.writes.length, 2);
+  assert.equal(f.writes[1].options.headers['If-Match'], 'W/"2"');
+  assert.deepEqual(
+    trigger(f.backups[1].clientdata.properties.definition).evaluatedRecurrence,
+    schedule,
+  );
+});
+
+test('server-recomputed evaluatedRecurrence verifies even when submitted JSON carried a stale record', async () => {
+  const updatedSchedule = { ...schedule, interval: 2 };
+  const initialDefinition = {
+    ...scheduled,
+    triggers: {
+      'Weekly/~': {
+        type: 'Recurrence',
+        recurrence: schedule,
+        evaluatedRecurrence: schedule,
+      },
+    },
+  };
+  const f = fixture('success', 0, (saved) => {
+    trigger(saved).evaluatedRecurrence = structuredClone(updatedSchedule);
+  });
+  const clientData = structuredClone(f.oldClient);
+  clientData.properties.definition = structuredClone(initialDefinition);
+  f.change({ clientdata: JSON.stringify(clientData) });
+  const doc = await f.service.load(owner, tenant, id);
+  const submittedDefinition = structuredClone(initialDefinition);
+  trigger(submittedDefinition).recurrence = updatedSchedule;
+  const submitted = JSON.stringify(submittedDefinition);
+  const result = await f.service.upload(owner, doc.sessionId, submitted);
+  assert.equal(result.outcome, 'verified');
+  assert.equal(result.document.text, submitted);
+  assert.equal(f.writes.length, 1);
+});
+
+test('reconciliation accepts the same service supplement without another write', async () => {
+  const f = fixture('unknown', 0, supplement);
+  const doc = await f.service.load(owner, tenant, id);
+  const submitted = JSON.stringify(scheduled);
+  assert.equal((await f.service.upload(owner, doc.sessionId, submitted)).outcome, 'unknown');
+  f.recover();
+  const result = await f.service.reconcile(owner, doc.sessionId);
+  assert.equal(result.outcome, 'verified');
+  assert.equal(result.document.text, submitted);
+  assert.equal(f.writes.length, 1);
+});
+
+test('a previously stored supplement cannot verify a rejected or unchanged lost write', async () => {
+  for (const mode of ['reject', 'lostUnchanged']) {
+    const f = fixture(mode);
+    const clientData = structuredClone(f.oldClient);
+    clientData.properties.definition = structuredClone(scheduled);
+    supplement(clientData.properties.definition);
+    f.change({ clientdata: JSON.stringify(clientData) });
+    const doc = await f.service.load(owner, tenant, id);
+    const result = await f.service.upload(owner, doc.sessionId, JSON.stringify(scheduled));
+    assert.equal(result.outcome, mode === 'reject' ? 'unchanged' : 'unknown');
+    if (mode === 'lostUnchanged')
+      assert.equal((await f.service.reconcile(owner, doc.sessionId)).outcome, 'unchanged');
+    assert.equal(f.writes.length, 1);
+  }
+});
+
+test('service supplement never masks meaningful read-back differences', async () => {
+  const changedSchedule = { ...schedule, interval: 2 };
+  for (const [submitted, persist] of [
+    [
+      scheduled,
+      (stored) => {
+        trigger(stored).evaluatedRecurrence = changedSchedule;
+      },
+    ],
+    [
+      scheduled,
+      (stored) => {
+        supplement(stored);
+        trigger(stored).recurrence = changedSchedule;
+      },
+    ],
+    [
+      scheduled,
+      (stored) => {
+        supplement(stored);
+        stored.actions.Action.inputs = 'other';
+      },
+    ],
+    [
+      scheduled,
+      (stored) => {
+        supplement(stored);
+        stored.evaluatedRecurrence = schedule;
+      },
+    ],
+    [
+      { ...scheduled, triggers: { 'Weekly/~': { ...trigger(scheduled), type: 'Request' } } },
+      supplement,
+    ],
+    [
+      {
+        ...scheduled,
+        triggers: { 'Weekly/~': { ...trigger(scheduled), evaluatedRecurrence: null } },
+      },
+      supplement,
+    ],
+  ]) {
+    const f = fixture('success', 0, persist);
+    const doc = await f.service.load(owner, tenant, id);
+    const text = JSON.stringify(submitted);
+    assert.equal((await f.service.upload(owner, doc.sessionId, text)).outcome, 'conflict');
+    await assert.rejects(f.service.upload(owner, doc.sessionId, text), { code: 'UPLOAD_PENDING' });
+    assert.equal(f.writes.length, 1);
+  }
+});
+
+test('drift, changed capability, wrong account and backup failure stop before a write', async () => {
+  for (const mode of ['etag', 'clientdata', 'capability', 'owner', 'backupFail']) {
+    const f = fixture(mode);
+    const doc = await f.service.load(owner, tenant, id);
+    if (mode === 'etag') f.change({ '@odata.etag': 'W/"9"' });
+    if (mode === 'clientdata')
+      f.change({ clientdata: JSON.stringify({ ...f.oldClient, extra: true }) });
+    if (mode === 'capability') f.change({ componentstate: 1 });
+    await assert.rejects(
+      f.service.upload(
+        mode === 'owner' ? `${tenant}:other@example.test` : owner,
+        doc.sessionId,
+        next,
+      ),
+    );
+    assert.equal(f.writes.length, 0);
+  }
+});
+test('protected exact-row states and non-solution sessions never upload', async () => {
+  for (const state of [1, 2, 3, undefined, '0']) {
+    const f = fixture('success', state);
+    if (state === undefined) f.change({ componentstate: undefined });
+    const doc = await f.service.load(owner, tenant, id);
+    await assert.rejects(f.service.upload(owner, doc.sessionId, next), {
+      code: 'FLOW_WRITE_PROTECTED',
+    });
+    assert.equal(f.writes.length, 0);
+  }
+  const f = fixture();
+  const local = await f.service.load(owner, tenant, `flowrp~${id}`);
+  assert.equal(local.capability, 'local');
+  assert.equal(local.state, undefined);
+  assert.equal(local.modifiedOn, undefined);
+  assert.equal(f.reads.length, 1);
+  await assert.rejects(f.service.upload(owner, local.sessionId, next), {
+    code: 'FLOW_WRITE_PROTECTED',
+  });
+  assert.equal(f.writes.length, 0);
+});
+
+test('document open accepts identical list duplicates but cannot grant access for conflicting duplicates', async () => {
+  const { session } = fixture();
+  const listing = { name: id, properties: { displayName: 'Synthetic flow', userType: 'Owner' } };
+  let conflict = false;
+  const fetchImpl = async (input) => {
+    const url = new URL(input);
+    if (url.pathname.endsWith('/flows')) {
+      if (url.searchParams.has('$filter')) return Response.json({ value: [] });
+      const second = conflict
+        ? { ...listing, properties: { ...listing.properties, userType: 'SharedWithMe' } }
+        : structuredClone(listing);
+      return Response.json({ value: [listing, second] });
+    }
+    return Response.json({ name: id, properties: { ...listing.properties, definition } });
+  };
+  const service = createDocuments({
+    session,
+    inventory: { environment: () => ({ url: 'https://example.test' }) },
+    reader: createReader(fetchImpl),
+    fetchImpl,
+    backup: async () => {},
+    flowRpAttempts: { read: async () => null, save: async () => {}, clear: async () => {} },
+  });
+  assert.equal((await service.load(owner, tenant, `flowrp~${id}`)).capability, 'writable');
+  conflict = true;
+  const local = await service.load(owner, tenant, `flowrp~${id}`);
+  assert.equal(local.capability, 'local');
+  await assert.rejects(service.upload(owner, local.sessionId, next), {
+    code: 'FLOW_WRITE_PROTECTED',
+  });
+});
+test('lost write response is verified from remote state without a second PATCH', async () => {
+  const f = fixture('lost');
+  const doc = await f.service.load(owner, tenant, id);
+  assert.equal((await f.service.upload(owner, doc.sessionId, next)).outcome, 'verified');
+  assert.equal(f.writes.length, 1);
+});
+test('unknown result blocks another write until explicit reconciliation', async () => {
+  const f = fixture('unknown');
+  const doc = await f.service.load(owner, tenant, id);
+  assert.equal((await f.service.upload(owner, doc.sessionId, next)).outcome, 'unknown');
+  await assert.rejects(f.service.upload(owner, doc.sessionId, next), { code: 'UPLOAD_PENDING' });
+  f.recover();
+  assert.equal((await f.service.reconcile(owner, doc.sessionId)).outcome, 'verified');
+  assert.equal(f.writes.length, 1);
+});
+
+test('another editor or reopening the same flow cannot bypass an unresolved write', async () => {
+  const f = fixture('unknown');
+  const first = await f.service.load(owner, tenant, id);
+  const second = await f.service.load(owner, tenant, id);
+  assert.equal((await f.service.upload(owner, first.sessionId, next)).outcome, 'unknown');
+  await assert.rejects(f.service.upload(owner, second.sessionId, next), { code: 'UPLOAD_PENDING' });
+  const reopened = await f.service.load(owner, tenant, id);
+  assert.equal(reopened.sessionId, first.sessionId);
+  assert.equal(reopened.pendingText, next);
+  assert.deepEqual(JSON.parse(reopened.text), definition);
+  f.recover();
+  assert.equal((await f.service.reconcile(owner, second.sessionId)).outcome, 'verified');
+  assert.equal(f.writes.length, 1);
+});
+
+test('loading beyond the idle limit evicts the oldest untouched session and preserves a pending write', async () => {
+  const f = fixture('unknown');
+  const pending = await f.service.load(owner, tenant, id);
+  assert.equal((await f.service.upload(owner, pending.sessionId, next)).outcome, 'unknown');
+
+  const loadIdle = () => f.service.load(owner, tenant, `flowrp~${id}`);
+  const touched = await loadIdle();
+  const oldest = await loadIdle();
+  for (let i = 0; i < 30; i += 1) await loadIdle();
+  await assert.rejects(f.service.upload(owner, touched.sessionId, next), {
+    code: 'FLOW_WRITE_PROTECTED',
+  });
+  const newest = await loadIdle();
+
+  await assert.rejects(f.service.reconcile(owner, oldest.sessionId), { code: 'DOCUMENT_EXPIRED' });
+  await assert.rejects(f.service.upload(owner, oldest.sessionId, next), {
+    code: 'DOCUMENT_EXPIRED',
+  });
+  for (const doc of [touched, newest]) {
+    await assert.rejects(f.service.upload(owner, doc.sessionId, next), {
+      code: 'FLOW_WRITE_PROTECTED',
+    });
+  }
+  f.recover();
+  assert.equal((await f.service.reconcile(owner, pending.sessionId)).outcome, 'verified');
+  assert.equal(f.writes.length, 1);
+});
+
+test('pruning and clearIdle preserve locked conflicts and pending reconciliations', async () => {
+  for (const [mode, outcome] of [
+    ['unknown', 'unknown'],
+    ['mismatch', 'conflict'],
+  ]) {
+    const f = fixture(mode);
+    const protectedDoc = await f.service.load(owner, tenant, id);
+    assert.equal((await f.service.upload(owner, protectedDoc.sessionId, next)).outcome, outcome);
+
+    let idle;
+    for (let i = 0; i < 33; i += 1) idle = await f.service.load(owner, tenant, `flowrp~${id}`);
+    f.service.clearIdle();
+    await assert.rejects(f.service.upload(owner, idle.sessionId, next), {
+      code: 'DOCUMENT_EXPIRED',
+    });
+    await assert.rejects(f.service.upload(owner, protectedDoc.sessionId, next), {
+      code: 'UPLOAD_PENDING',
+    });
+    f.recover();
+    assert.equal(
+      (await f.service.reconcile(owner, protectedDoc.sessionId)).outcome,
+      mode === 'unknown' ? 'verified' : 'conflict',
+    );
+    assert.equal(f.writes.length, 1);
+  }
+});
+
+test('rejection stays unchanged and a mismatched read-back remains a conflict', async () => {
+  for (const [mode, outcome] of [
+    ['reject', 'unchanged'],
+    ['mismatch', 'conflict'],
+  ]) {
+    const f = fixture(mode);
+    const doc = await f.service.load(owner, tenant, id);
+    assert.equal((await f.service.upload(owner, doc.sessionId, next)).outcome, outcome);
+    assert.equal(f.writes.length, 1);
+    if (mode === 'mismatch')
+      await assert.rejects(f.service.upload(owner, doc.sessionId, next), {
+        code: 'UPLOAD_PENDING',
+      });
+  }
+});
+
+test('Dataverse retains only a known rejection code and names from the submitted definition', async () => {
+  const f = fixture(
+    Response.json(
+      {
+        error: {
+          code: '0x80060467',
+          message:
+            "Flow save failed with code 'OpenApiOperationParameterValidationFailed' and message 'Input parameter 'item/Title' in action '更新' has value 'private-value''",
+          details: [{ token: 'private-token' }],
+        },
+      },
+      { status: 400 },
+    ),
+  );
+  const doc = await f.service.load(owner, tenant, id);
+  const submitted = JSON.stringify({
+    ...definition,
+    actions: {
+      Group: {
+        type: 'Scope',
+        actions: {
+          更新: {
+            type: 'OpenApiConnection',
+            inputs: { parameters: { 'item/Title': 'private-value' } },
+          },
+        },
+      },
+    },
+  });
+  const result = await f.service.upload(owner, doc.sessionId, submitted);
+  assert.deepEqual(uploadResultSchema.parse(result), {
+    outcome: 'unchanged',
+    document: null,
+    rejection: {
+      kind: 'definition',
+      code: 'OpenApiOperationParameterValidationFailed',
+      action: '更新',
+      parameter: 'item/Title',
+    },
+  });
+  assert.equal(f.writes.length, 1);
+});
+test('a status or arbitrary provider text cannot turn into a definition error or leak to the caller', async () => {
+  for (const [status, rejection] of [
+    [400, { kind: 'other' }],
+    [401, { kind: 'auth' }],
+    [403, { kind: 'permission' }],
+    [404, { kind: 'missing' }],
+    [409, { kind: 'conflict' }],
+    [412, { kind: 'conflict' }],
+    [422, { kind: 'other' }],
+    [500, undefined],
+  ]) {
+    const f = fixture(
+      Response.json(
+        { error: { code: 'secret-code', message: "InvalidTemplate action 'Action' secret" } },
+        { status },
+      ),
+    );
+    const doc = await f.service.load(owner, tenant, id);
+    const result = await f.service.upload(owner, doc.sessionId, next);
+    assert.deepEqual(
+      result,
+      rejection
+        ? { outcome: 'unchanged', document: null, rejection }
+        : { outcome: 'unknown', document: null },
+    );
+    assert.equal(f.writes.length, 1);
+  }
+});
+test('a lost response and an unchanged immediate read remain unknown until explicit reconciliation', async () => {
+  const f = fixture('lostUnchanged');
+  const doc = await f.service.load(owner, tenant, id);
+  assert.equal((await f.service.upload(owner, doc.sessionId, next)).outcome, 'unknown');
+  await assert.rejects(f.service.upload(owner, doc.sessionId, next), { code: 'UPLOAD_PENDING' });
+  assert.equal((await f.service.reconcile(owner, doc.sessionId)).outcome, 'unchanged');
+  assert.equal(f.writes.length, 1);
+});
+test('write session prevents auth mutation and releases the guard after failure', async () => {
+  const f = fixture();
+  await assert.rejects(
+    f.session.withSession(async () => {
+      await f.session.logout();
+    }, true),
+    { code: 'AUTH_BUSY' },
+  );
+  await f.session.logout();
+});
+test('real local backup persists the original data and refuses an unwritable target', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'FlowSlate backup '));
+  try {
+    await localBackup(directory)({ clientdata: { unknown: 'retained' } });
+    const [name] = await readdir(directory);
+    assert.deepEqual(JSON.parse(await readFile(path.join(directory, name), 'utf8')), {
+      clientdata: { unknown: 'retained' },
+    });
+    const blocker = path.join(directory, 'file');
+    await writeFile(blocker, 'x');
+    await assert.rejects(localBackup(path.join(blocker, 'nested'))({}), { code: 'BACKUP_FAILED' });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('real local HTTP load and upload routes preserve the write transaction and safe DTO', async () => {
+  const f = fixture();
+  const server = createHttpServer({
+    webRoot: '.',
+    api: applicationRoutes(f.session, {}, f.service),
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const post = (route, body) =>
+    fetch(origin + route, {
+      method: 'POST',
+      headers: { Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  try {
+    const opened = await post(ROUTES.document, {
+      account: owner,
+      environmentId: tenant,
+      flowId: id,
+    });
+    assert.equal(opened.status, 200);
+    const document = await opened.json();
+    assert.deepEqual(Object.keys(document).sort(), [
+      'capability',
+      'name',
+      'pendingText',
+      'sessionId',
+      'text',
+    ]);
+    const response = await post(ROUTES.upload, {
+      account: owner,
+      sessionId: document.sessionId,
+      text: next,
+    });
+    assert.equal(response.status, 200);
+    const result = await response.text();
+    assert.doesNotMatch(result, /Bearer|accessToken|actual-binding/);
+    assert.equal(JSON.parse(result).outcome, 'verified');
+    assert.equal(f.writes.length, 1);
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('real local HTTP trigger summary reads both Dataverse and Flow RP flows and exposes trigger facts', async (t) => {
+  const f = fixture();
+  f.oldClient.properties.definition = {
+    ...definition,
+    triggers: {
+      schedule: { type: 'Recurrence', recurrence: { interval: 1, frequency: 'Day' } },
+      manual: { type: 'Request', kind: 'PowerAppV2' },
+      notification: {
+        type: 'OpenApiConnectionWebhook',
+        inputs: {
+          host: {
+            apiId: '/providers/Microsoft.PowerApps/apis/shared_sharepointonline',
+            operationId: 'OnNewItem',
+          },
+          parameters: { list: 'private-list' },
+        },
+      },
+      future: { type: 'Request', kind: 'Unrecognized' },
+    },
+  };
+  f.change({ clientdata: JSON.stringify(f.oldClient) });
+  f.changeFlowRp({
+    ...definition,
+    triggers: {
+      When_a_new_response_is_submitted: {
+        splitOn: "@triggerOutputs()?['body/value']",
+        type: 'OpenApiConnectionWebhook',
+        inputs: {
+          parameters: { form_id: 'synthetic-form-id' },
+          host: {
+            apiId: '/providers/Microsoft.PowerApps/apis/shared_microsoftforms',
+            connectionName: 'shared_microsoftforms',
+            operationId: 'CreateFormWebhook',
+          },
+        },
+      },
+    },
+  });
+  const server = createHttpServer({
+    webRoot: '.',
+    api: applicationRoutes(f.session, {}, f.service),
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const summary = (values = {}) => {
+    const query = new URLSearchParams({
+      account: owner,
+      environmentId: tenant,
+      flowId: id,
+      ...values,
+    });
+    return fetch(`${origin}${ROUTES.triggerSummary}?${query}`);
+  };
+  const response = await summary();
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), {
+    triggers: [
+      { kind: 'recurrence' },
+      { kind: 'powerApps' },
+      { kind: 'connectorWebhook', connector: 'shared_sharepointonline', operationId: 'OnNewItem' },
+      { kind: 'unknown' },
+    ],
+  });
+  const flowRpResponse = await summary({ flowId: `flowrp~${id}` });
+  assert.equal(flowRpResponse.status, 200);
+  assert.deepEqual(await flowRpResponse.json(), {
+    triggers: [
+      {
+        kind: 'connectorWebhook',
+        connector: 'shared_microsoftforms',
+        operationId: 'CreateFormWebhook',
+      },
+    ],
+  });
+  assert.equal((await summary({ flowId: 'flowrp~bad-id' })).status, 400);
+  assert.equal((await summary({ account: `${tenant}:other@example.test` })).status, 409);
+  assert.equal(f.reads.length, 2);
+  const upstream = new URL(f.reads[0]);
+  assert.equal(upstream.origin, 'https://company.crm.dynamics.com');
+  assert.equal(upstream.pathname, `/api/data/v9.2/workflows(${id})`);
+  const flowRpUpstream = new URL(f.reads[1]);
+  assert.equal(flowRpUpstream.hostname, 'api.flow.microsoft.com');
+  assert.equal(
+    flowRpUpstream.pathname,
+    `/providers/Microsoft.ProcessSimple/environments/${tenant}/flows/${id}`,
+  );
+  assert.equal(f.writes.length, 0);
+  assert.equal(f.backups.length, 0);
+});
